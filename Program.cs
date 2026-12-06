@@ -742,7 +742,6 @@ namespace VinylNowPlaying
         private DispatcherTimer _pollTimer;
         private DispatcherTimer _smoothTimelineTimer;
         private DispatcherTimer _flyOutGraceTimer;
-        private DispatcherTimer _lyricsHideGraceTimer;
         private MediaManager _media;
         private LyricsManager _lyricsManager = new LyricsManager();
         private CancellationTokenSource _lyricsCts;
@@ -785,17 +784,6 @@ namespace VinylNowPlaying
                 if (!_isPlaying)
                 {
                     FlyOut();
-                }
-            };
-
-            _lyricsHideGraceTimer = new DispatcherTimer();
-            _lyricsHideGraceTimer.Interval = TimeSpan.FromSeconds(2.0);
-            _lyricsHideGraceTimer.Tick += (s, e) =>
-            {
-                _lyricsHideGraceTimer.Stop();
-                if (_currentLyrics == null || _currentLyrics.Lines == null || _currentLyrics.Lines.Count == 0)
-                {
-                    HideKaraokeCard(false);
                 }
             };
 
@@ -2004,25 +1992,22 @@ namespace VinylNowPlaying
             _currentLyrics = null;
             _lastActiveLyricIndex = -2;
 
-            // Keep existing karaoke panel visible for a 2s grace period while waiting for next track lyrics
-            if (_isFlownIn && _lyricsPanelShown)
-            {
-                _lyricsHideGraceTimer.Stop();
-                _lyricsHideGraceTimer.Start();
-            }
-
             LyricsData data = await _lyricsManager.FetchLyricsAsync(title, artist, duration, ct);
             if (ct.IsCancellationRequested) return;
 
             if (data != null && data.Lines != null && data.Lines.Count > 0)
             {
-                _lyricsHideGraceTimer.Stop();
                 _currentLyrics = data;
                 _lastActiveLyricIndex = -2;
                 UpdateKaraokeLine(GetEffectivePosition());
                 // If the pill is already on screen (e.g. previous song had no lyrics), emerge out of the pill!
                 if (_isFlownIn && _lyricsEnabled)
                     ShowKaraokeCard(false);
+            }
+            else
+            {
+                // New track has no lyrics: hide karaoke card immediately without waiting
+                HideKaraokeCard(false);
             }
         }
 
@@ -2216,7 +2201,6 @@ namespace VinylNowPlaying
             _pollTimer.Stop();
             _smoothTimelineTimer.Stop();
             _flyOutGraceTimer.Stop();
-            _lyricsHideGraceTimer.Stop();
             if (_lyricsCts != null) _lyricsCts.Cancel();
             base.OnClosed(e);
         }
