@@ -26,6 +26,9 @@ using MenuItem = System.Windows.Controls.MenuItem;
 using MessageBox = System.Windows.MessageBox;
 using Point = System.Windows.Point;
 using Size = System.Windows.Size;
+using WpfColor = System.Windows.Media.Color;
+using WpfBrushes = System.Windows.Media.Brushes;
+using WpfImage = System.Windows.Controls.Image;
 using WpfContextMenu = System.Windows.Controls.ContextMenu;
 
 namespace VinylNowPlaying
@@ -351,19 +354,68 @@ namespace VinylNowPlaying
     }
 
     // ==========================================
-    // 3. MAIN OVERLAY WINDOW
+    // 3. MAIN LIQUID GLASS OVERLAY WINDOW
     // ==========================================
     public class MainWindow : Window
     {
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+
+        private const double WindowWidth = 356.0;
+        private const double WindowHeight = 104.0;
+        private const double CapsuleLeft = 50.0;
+        private const double CapsuleTop = 15.0; // (104 - 74) / 2
+        private const double CapsuleWidth = 282.0;
+        private const double CapsuleHeight = 74.0;
+        private const double CapsuleRadius = 37.0;
+        private const double ProgressMaxWidth = 216.0;
+
+        private static readonly WpfColor DefaultAccentColor = WpfColor.FromRgb(108, 168, 255);
 
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowCompositionAttributeData
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AccentPolicy
+        {
+            public int AccentState;
+            public int AccentFlags;
+            public uint GradientColor;
+            public int AnimationId;
+        }
+
+        // Real DWM Acrylic blur backdrop window parked behind the pill
+        private Window _backdropWindow;
+        private bool _backdropInitialized = false;
 
         private Grid _rootContainer;
         private TranslateTransform _slideTransform;
@@ -376,11 +428,21 @@ namespace VinylNowPlaying
         private TextBlock _txtTitle;
         private TextBlock _txtArtist;
         private TextBlock _txtTime;
+        private Grid _barTrack;
         private Border _progressBarTrack;
         private Border _progressBarFill;
+        private Ellipse _progressOrb;
+
+        // Liquid Glass optical brushes & animation transforms
+        private GradientStop _ambientGlowStop0;
+        private GradientStop _ambientGlowStop1;
+        private GradientStop _progressFillEndStop;
+        private DropShadowEffect _progressGlowEffect;
+        private TranslateTransform _shimmerTransform;
 
         private VisualBrush _defaultCoverBrush;
         private BitmapImage _vinylBaseTexture;
+        private ImageBrush _frostNoiseBrush;
 
         private bool _isFlownIn = false;
         private DispatcherTimer _pollTimer;
@@ -400,8 +462,8 @@ namespace VinylNowPlaying
             InitializeWindowProperties();
             CreateDefaultAssets();
             BuildUI();
+            InitializeBackdropWindow();
 
-            // Poll media session every 400ms
             _pollTimer = new DispatcherTimer();
             _pollTimer.Interval = TimeSpan.FromMilliseconds(400);
             _pollTimer.Tick += async (s, e) =>
@@ -409,7 +471,6 @@ namespace VinylNowPlaying
                 await _media.UpdateAsync();
             };
 
-            // Smooth 100ms timer for real-time live timeline movement!
             _smoothTimelineTimer = new DispatcherTimer();
             _smoothTimelineTimer.Interval = TimeSpan.FromMilliseconds(100);
             _smoothTimelineTimer.Tick += (s, e) =>
@@ -423,19 +484,120 @@ namespace VinylNowPlaying
         private void InitializeWindowProperties()
         {
             Title = "Vinyl Now Playing";
-            Width = 350;
-            Height = 96;
+            Width = WindowWidth;
+            Height = WindowHeight;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
-            Background = System.Windows.Media.Brushes.Transparent;
+            Background = WpfBrushes.Transparent;
             Topmost = true;
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
 
             Rect workArea = SystemParameters.WorkArea;
-            Left = workArea.Right - Width - 20;
-            Top = workArea.Bottom - Height - 20;
+            Left = workArea.Right - Width - 18;
+            Top = workArea.Bottom - Height - 18;
+        }
+
+        private void InitializeBackdropWindow()
+        {
+            _backdropWindow = new Window
+            {
+                Width = CapsuleWidth - 2.0,
+                Height = CapsuleHeight - 2.0,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = WpfBrushes.Transparent,
+                Topmost = true,
+                ShowInTaskbar = false,
+                ShowActivated = false,
+                ResizeMode = ResizeMode.NoResize,
+                IsHitTestVisible = false
+            };
+
+            _backdropWindow.SourceInitialized += (s, e) =>
+            {
+                IntPtr bgHwnd = new WindowInteropHelper(_backdropWindow).Handle;
+                int exStyle = GetWindowLong(bgHwnd, GWL_EXSTYLE);
+                SetWindowLong(bgHwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+
+                ApplyBackdropRegionAndAcrylic(bgHwnd);
+                _backdropInitialized = true;
+            };
+        }
+
+        private void ApplyBackdropRegionAndAcrylic(IntPtr bgHwnd)
+        {
+            try
+            {
+                double dpiX = 1.0, dpiY = 1.0;
+                PresentationSource source = PresentationSource.FromVisual(this);
+                if (source != null && source.CompositionTarget != null)
+                {
+                    dpiX = source.CompositionTarget.TransformToDevice.M11;
+                    dpiY = source.CompositionTarget.TransformToDevice.M22;
+                }
+
+                int pxW = (int)Math.Round((CapsuleWidth - 2.0) * dpiX);
+                int pxH = (int)Math.Round((CapsuleHeight - 2.0) * dpiY);
+                IntPtr rgn = CreateRoundRectRgn(0, 0, pxW + 1, pxH + 1, pxH, pxH);
+                SetWindowRgn(bgHwnd, rgn, true);
+
+                AccentPolicy accent = new AccentPolicy
+                {
+                    AccentState = 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    AccentFlags = 2,
+                    GradientColor = 0x140C0E16 // Subtle dark blur base; main tint comes from Liquid Glass WPF layers
+                };
+                int size = Marshal.SizeOf(accent);
+                IntPtr ptr = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(accent, ptr, false);
+                WindowCompositionAttributeData data = new WindowCompositionAttributeData
+                {
+                    Attribute = 19, // WCA_ACCENT_POLICY
+                    Data = ptr,
+                    SizeOfData = size
+                };
+                SetWindowCompositionAttribute(bgHwnd, ref data);
+                Marshal.FreeHGlobal(ptr);
+            }
+            catch { }
+        }
+
+        private void ShowBackdropBehindMain()
+        {
+            if (_backdropWindow == null || !_isFlownIn) return;
+            try
+            {
+                _backdropWindow.Left = Left + CapsuleLeft + 1.0;
+                _backdropWindow.Top = Top + CapsuleTop + 1.0;
+
+                if (!_backdropWindow.IsVisible)
+                    _backdropWindow.Show();
+
+                if (_backdropInitialized)
+                {
+                    IntPtr bgHwnd = new WindowInteropHelper(_backdropWindow).Handle;
+                    ApplyBackdropRegionAndAcrylic(bgHwnd);
+                }
+
+                IntPtr fgHwnd = new WindowInteropHelper(this).Handle;
+                IntPtr backHwnd = new WindowInteropHelper(_backdropWindow).Handle;
+                if (fgHwnd != IntPtr.Zero && backHwnd != IntPtr.Zero)
+                {
+                    SetWindowPos(fgHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(backHwnd, fgHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+            catch { }
+        }
+
+        private void HideBackdrop()
+        {
+            if (_backdropWindow != null && _backdropWindow.IsVisible)
+            {
+                _backdropWindow.Hide();
+            }
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -471,25 +633,65 @@ namespace VinylNowPlaying
             }
             catch { }
 
+            _frostNoiseBrush = CreateFrostNoiseBrush();
+
+            // Clean crimson-rose vinyl center label with delicate concentric accent & note tucked cleanly below spindle
             Grid defGrid = new Grid { Width = 48, Height = 48 };
             Ellipse bg = new Ellipse
             {
                 Width = 48,
                 Height = 48,
-                Fill = new RadialGradientBrush(System.Windows.Media.Color.FromRgb(220, 42, 58), System.Windows.Media.Color.FromRgb(115, 15, 25))
+                Fill = new RadialGradientBrush(WpfColor.FromRgb(220, 52, 88), WpfColor.FromRgb(82, 16, 38))
+            };
+            Ellipse innerRing = new Ellipse
+            {
+                Width = 36,
+                Height = 36,
+                Stroke = new SolidColorBrush(WpfColor.FromArgb(65, 255, 220, 230)),
+                StrokeThickness = 0.8
             };
             TextBlock note = new TextBlock
             {
                 Text = "♫",
-                FontSize = 20,
-                FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromArgb(210, 255, 255, 255)),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(220, 255, 240, 245)),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 7)
             };
             defGrid.Children.Add(bg);
+            defGrid.Children.Add(innerRing);
             defGrid.Children.Add(note);
             _defaultCoverBrush = new VisualBrush(defGrid) { Stretch = Stretch.UniformToFill };
+        }
+
+        private ImageBrush CreateFrostNoiseBrush()
+        {
+            const int size = 96;
+            byte[] pixels = new byte[size * size * 4];
+            Random rng = new Random(1337);
+            for (int i = 0; i < pixels.Length; i += 4)
+            {
+                byte v = (byte)rng.Next(185, 256);
+                byte a = (byte)rng.Next(8, 26);
+                pixels[i] = v;
+                pixels[i + 1] = v;
+                pixels[i + 2] = v;
+                pixels[i + 3] = a;
+            }
+
+            WriteableBitmap wb = new WriteableBitmap(size, size, 96, 96, PixelFormats.Bgra32, null);
+            wb.WritePixels(new Int32Rect(0, 0, size, size), pixels, size * 4, 0);
+            wb.Freeze();
+
+            return new ImageBrush(wb)
+            {
+                TileMode = TileMode.Tile,
+                Viewport = new Rect(0, 0, size, size),
+                ViewportUnits = BrushMappingMode.Absolute,
+                Opacity = 0.06
+            };
         }
 
         private void BuildUI()
@@ -498,90 +700,256 @@ namespace VinylNowPlaying
 
             _rootContainer = new Grid
             {
-                Width = 350,
-                Height = 96,
-                Background = System.Windows.Media.Brushes.Transparent,
+                Width = WindowWidth,
+                Height = WindowHeight,
+                Background = WpfBrushes.Transparent,
                 RenderTransform = _slideTransform,
                 ClipToBounds = false
             };
 
             _rootContainer.MouseLeftButtonDown += (s, e) =>
             {
-                if (e.ButtonState == MouseButtonState.Pressed)
-                    DragMove();
-            };
-
-            _rootContainer.MouseLeftButtonDown += (s, e) =>
-            {
                 if (e.ClickCount == 2)
+                {
                     ResetPosition();
+                    return;
+                }
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    HideBackdrop();
+                    DragMove();
+                    ShowBackdropBehindMain();
+                }
             };
 
             _rootContainer.ContextMenu = CreateContextMenu();
 
-            // 1. THE CAPSULE CARD (Чистый минималистичный вид: Название, Автор, Таймлайн)
+            // =========================================================
+            // 1. LIQUID GLASS PILL CAPSULE
+            // =========================================================
+            LinearGradientBrush fresnelBorderBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1)
+            };
+            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(220, 255, 255, 255), 0.00));
+            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(108, 212, 234, 255), 0.24));
+            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(32, 255, 255, 255), 0.50));
+            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(56, 160, 200, 255), 0.78));
+            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(155, 222, 240, 255), 1.00));
+
             _capsuleCard = new Border
             {
-                Width = 280,
-                Height = 74,
+                Width = CapsuleWidth,
+                Height = CapsuleHeight,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(48, 0, 0, 0),
-                CornerRadius = new CornerRadius(24),
-                Background = new LinearGradientBrush(
-                    System.Windows.Media.Color.FromRgb(20, 20, 24),
-                    System.Windows.Media.Color.FromRgb(11, 11, 13),
-                    new Point(0, 0),
-                    new Point(1, 1)),
-                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(46, 46, 56)),
-                BorderThickness = new Thickness(1.2),
+                Margin = new Thickness(CapsuleLeft, 0, 0, 0),
+                CornerRadius = new CornerRadius(CapsuleRadius),
+                BorderBrush = fresnelBorderBrush,
+                BorderThickness = new Thickness(1.4),
                 Effect = new DropShadowEffect
                 {
-                    Color = Colors.Black,
-                    BlurRadius = 18,
-                    ShadowDepth = 4,
+                    Color = WpfColor.FromRgb(4, 6, 12),
+                    BlurRadius = 22,
+                    ShadowDepth = 6,
                     Direction = 315,
-                    Opacity = 0.85
+                    Opacity = 0.72
                 }
             };
 
+            // Inner clipped container so all glass optics conform seamlessly to the pill silhouette
+            Grid glassClipRoot = new Grid
+            {
+                Clip = new RectangleGeometry(new Rect(0, 0, CapsuleWidth - 2.8, CapsuleHeight - 2.8), CapsuleRadius - 1.4, CapsuleRadius - 1.4)
+            };
+
+            // Layer 1: Translucent dark smoked liquid glass body
+            LinearGradientBrush smokedGlassBg = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0.95, 1)
+            };
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(136, 22, 26, 36), 0.0));
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(156, 13, 15, 23), 0.55));
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(170, 9, 11, 17), 1.0));
+
+            glassClipRoot.Children.Add(new Border
+            {
+                Background = smokedGlassBg,
+                IsHitTestVisible = false
+            });
+
+            // Layer 2: Adaptive album-cover chromatic refraction aura (radiates from vinyl side)
+            _ambientGlowStop0 = new GradientStop(WpfColor.FromArgb(100, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.0);
+            _ambientGlowStop1 = new GradientStop(WpfColor.FromArgb(38, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.45);
+            RadialGradientBrush ambientRefraction = new RadialGradientBrush
+            {
+                Center = new Point(0.08, 0.55),
+                GradientOrigin = new Point(0.05, 0.50),
+                RadiusX = 0.78,
+                RadiusY = 0.95
+            };
+            ambientRefraction.GradientStops.Add(_ambientGlowStop0);
+            ambientRefraction.GradientStops.Add(_ambientGlowStop1);
+            ambientRefraction.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 0, 0, 0), 1.0));
+
+            glassClipRoot.Children.Add(new Border
+            {
+                Background = ambientRefraction,
+                IsHitTestVisible = false
+            });
+
+            // Secondary cool ice-tint reflection on top-right
+            RadialGradientBrush coolCaustic = new RadialGradientBrush
+            {
+                Center = new Point(0.88, 0.14),
+                GradientOrigin = new Point(0.92, 0.08),
+                RadiusX = 0.55,
+                RadiusY = 0.65
+            };
+            coolCaustic.GradientStops.Add(new GradientStop(WpfColor.FromArgb(46, 185, 224, 255), 0.0));
+            coolCaustic.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 185, 224, 255), 1.0));
+            glassClipRoot.Children.Add(new Border { Background = coolCaustic, IsHitTestVisible = false });
+
+            // Layer 3: Frosted micro-grain layer
+            glassClipRoot.Children.Add(new Border
+            {
+                Background = _frostNoiseBrush,
+                IsHitTestVisible = false
+            });
+
+            // Layer 4: Smooth full-width top glass meniscus (curved overhead sheen, clipped cleanly by pill)
+            LinearGradientBrush topMeniscusBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1)
+            };
+            topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(74, 255, 255, 255), 0.00));
+            topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(24, 232, 245, 255), 0.44));
+            topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 1.00));
+
+            glassClipRoot.Children.Add(new Border
+            {
+                Height = 35,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = topMeniscusBrush,
+                IsHitTestVisible = false
+            });
+
+            // Subtle bottom internal caustic bounce
+            LinearGradientBrush bottomBounceBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1)
+            };
+            bottomBounceBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 200, 228, 255), 0.0));
+            bottomBounceBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(28, 200, 228, 255), 1.0));
+
+            glassClipRoot.Children.Add(new Border
+            {
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Background = bottomBounceBrush,
+                IsHitTestVisible = false
+            });
+
+            // Layer 5: Animated liquid specular shimmer beam
+            _shimmerTransform = new TranslateTransform(-140, 0);
+            LinearGradientBrush shimmerBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 0)
+            };
+            shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 0.0));
+            shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(54, 235, 248, 255), 0.5));
+            shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 1.0));
+
+            Border shimmerBeam = new Border
+            {
+                Width = 96,
+                Height = 120,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = shimmerBrush,
+                IsHitTestVisible = false,
+                RenderTransform = new TransformGroup
+                {
+                    Children = new TransformCollection
+                    {
+                        new SkewTransform(-22, 0),
+                        _shimmerTransform
+                    }
+                }
+            };
+            glassClipRoot.Children.Add(shimmerBeam);
+
+            // Layer 6: Inner 3D glass bevel highlight rim
+            LinearGradientBrush innerBevelBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1)
+            };
+            innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(92, 255, 255, 255), 0.0));
+            innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(14, 255, 255, 255), 0.45));
+            innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(40, 195, 224, 255), 1.0));
+
+            glassClipRoot.Children.Add(new Border
+            {
+                Margin = new Thickness(0.5),
+                CornerRadius = new CornerRadius(CapsuleRadius - 2),
+                BorderBrush = innerBevelBrush,
+                BorderThickness = new Thickness(1.0),
+                IsHitTestVisible = false
+            });
+
+            // Layer 7: Metadata (Title, Artist, Liquid Progress Timeline)
             Grid metaGrid = new Grid
             {
-                Margin = new Thickness(44, 8, 14, 8)
+                Margin = new Thickness(46, 9, 18, 8)
             };
-            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Название трека
-            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Автор
-            metaGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Отступ
-            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Таймлайн
+            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            metaGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // Название песни
+            DropShadowEffect textReadabilityShadow = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 6,
+                ShadowDepth = 1,
+                Direction = 270,
+                Opacity = 0.72
+            };
+
             _txtTitle = new TextBlock
             {
                 Text = "Ожидание трека...",
                 FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = System.Windows.Media.Brushes.White,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(252, 253, 255)),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
-                MaxWidth = 215
+                MaxWidth = ProgressMaxWidth,
+                Effect = textReadabilityShadow
             };
             Grid.SetRow(_txtTitle, 0);
             metaGrid.Children.Add(_txtTitle);
 
-            // Автор
             _txtArtist = new TextBlock
             {
                 Text = "Запустите музыку",
                 FontSize = 11.5,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(160, 160, 172)),
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(215, 218, 228, 244)),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 1, 0, 0),
-                MaxWidth = 215
+                MaxWidth = ProgressMaxWidth,
+                Effect = textReadabilityShadow
             };
             Grid.SetRow(_txtArtist, 1);
             metaGrid.Children.Add(_txtArtist);
 
-            // Таймлайн (Прогресс бар и время)
+            // Liquid Glass Timeline Bar + Glowing Playhead Orb + Time
             Grid progContainer = new Grid
             {
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -590,39 +958,77 @@ namespace VinylNowPlaying
             progContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             progContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            Grid barTrack = new Grid { Height = 3.5 };
+            _barTrack = new Grid { Height = 8 };
             _progressBarTrack = new Border
             {
-                Height = 3.5,
-                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(36, 36, 44)),
-                CornerRadius = new CornerRadius(1.75)
+                Height = 4.0,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = new SolidColorBrush(WpfColor.FromArgb(48, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(38, 255, 255, 255)),
+                BorderThickness = new Thickness(0.6),
+                CornerRadius = new CornerRadius(2.0)
             };
-            barTrack.Children.Add(_progressBarTrack);
+            _barTrack.Children.Add(_progressBarTrack);
+
+            _progressFillEndStop = new GradientStop(WpfColor.FromRgb(215, 236, 255), 1.0);
+            LinearGradientBrush liquidProgressBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 0)
+            };
+            liquidProgressBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(240, 255, 255, 255), 0.0));
+            liquidProgressBrush.GradientStops.Add(_progressFillEndStop);
+
+            _progressGlowEffect = new DropShadowEffect
+            {
+                Color = DefaultAccentColor,
+                BlurRadius = 8,
+                ShadowDepth = 0,
+                Opacity = 0.85
+            };
 
             _progressBarFill = new Border
             {
-                Height = 3.5,
+                Height = 4.0,
                 Width = 0,
+                VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Background = new LinearGradientBrush(
-                    System.Windows.Media.Color.FromRgb(255, 255, 255),
-                    System.Windows.Media.Color.FromRgb(200, 205, 215),
-                    new Point(0, 0),
-                    new Point(1, 0)),
-                CornerRadius = new CornerRadius(1.75)
+                Background = liquidProgressBrush,
+                CornerRadius = new CornerRadius(2.0),
+                Effect = _progressGlowEffect
             };
-            barTrack.Children.Add(_progressBarFill);
+            _barTrack.Children.Add(_progressBarFill);
 
-            Grid.SetRow(barTrack, 0);
-            progContainer.Children.Add(barTrack);
+            _progressOrb = new Ellipse
+            {
+                Width = 6.5,
+                Height = 6.5,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Fill = WpfBrushes.White,
+                Visibility = Visibility.Collapsed,
+                Margin = new Thickness(-3.25, 0, 0, 0),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.White,
+                    BlurRadius = 6,
+                    ShadowDepth = 0,
+                    Opacity = 0.92
+                }
+            };
+            _barTrack.Children.Add(_progressOrb);
+
+            Grid.SetRow(_barTrack, 0);
+            progContainer.Children.Add(_barTrack);
 
             _txtTime = new TextBlock
             {
                 Text = "00:00 / 00:00",
                 FontSize = 9.5,
-                Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(110, 110, 122)),
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(195, 205, 218, 238)),
                 HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 2, 0, 0)
+                Margin = new Thickness(0, 1, 0, 0),
+                Effect = textReadabilityShadow
             };
             Grid.SetRow(_txtTime, 1);
             progContainer.Children.Add(_txtTime);
@@ -630,37 +1036,46 @@ namespace VinylNowPlaying
             Grid.SetRow(progContainer, 3);
             metaGrid.Children.Add(progContainer);
 
-            _capsuleCard.Child = metaGrid;
+            glassClipRoot.Children.Add(metaGrid);
+            _capsuleCard.Child = glassClipRoot;
             _rootContainer.Children.Add(_capsuleCard);
 
-            // 2. ВИНstorage/ПЛАСТИНКА (слева, выступает за пределы капсулы)
-            _vinylDisc = new Grid
+            // =========================================================
+            // 2. SPINNING VINYL RECORD + STATIONARY GLASS DOME LENS
+            // =========================================================
+            Grid vinylWrapper = new Grid
             {
-                Width = 80,
-                Height = 80,
+                Width = 84,
+                Height = 84,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 0, 0),
-                RenderTransformOrigin = new Point(0.5, 0.5),
+                Margin = new Thickness(6, 0, 0, 0),
                 Effect = new DropShadowEffect
                 {
-                    Color = Colors.Black,
-                    BlurRadius = 14,
-                    ShadowDepth = 3,
+                    Color = WpfColor.FromRgb(4, 6, 12),
+                    BlurRadius = 16,
+                    ShadowDepth = 4,
                     Direction = 315,
-                    Opacity = 0.9
+                    Opacity = 0.85
                 }
+            };
+
+            _vinylDisc = new Grid
+            {
+                Width = 84,
+                Height = 84,
+                RenderTransformOrigin = new Point(0.5, 0.5)
             };
             _vinylRotation = new RotateTransform(0);
             _vinylDisc.RenderTransform = _vinylRotation;
 
             if (_vinylBaseTexture != null)
             {
-                System.Windows.Controls.Image vinylImg = new System.Windows.Controls.Image
+                WpfImage vinylImg = new WpfImage
                 {
                     Source = _vinylBaseTexture,
-                    Width = 80,
-                    Height = 80,
+                    Width = 84,
+                    Height = 84,
                     Stretch = Stretch.UniformToFill
                 };
                 _vinylDisc.Children.Add(vinylImg);
@@ -669,10 +1084,10 @@ namespace VinylNowPlaying
             {
                 Ellipse disc = new Ellipse
                 {
-                    Width = 80,
-                    Height = 80,
-                    Fill = new RadialGradientBrush(System.Windows.Media.Color.FromRgb(28, 28, 32), System.Windows.Media.Color.FromRgb(12, 12, 14)),
-                    Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(55, 55, 62)),
+                    Width = 84,
+                    Height = 84,
+                    Fill = new RadialGradientBrush(WpfColor.FromRgb(30, 32, 38), WpfColor.FromRgb(10, 12, 16)),
+                    Stroke = new SolidColorBrush(WpfColor.FromRgb(65, 70, 82)),
                     StrokeThickness = 1.2
                 };
                 _vinylDisc.Children.Add(disc);
@@ -681,29 +1096,80 @@ namespace VinylNowPlaying
             _coverBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
             _coverLabel = new Ellipse
             {
-                Width = 36,
-                Height = 36,
+                Width = 38,
+                Height = 38,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Fill = _defaultCoverBrush,
-                Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(24, 24, 28)),
-                StrokeThickness = 1.2
+                Fill = _defaultCoverBrush
             };
             _vinylDisc.Children.Add(_coverLabel);
 
-            Ellipse spindle = new Ellipse
+            vinylWrapper.Children.Add(_vinylDisc);
+
+            // Stationary Liquid Glass Lens Overlay
+            Grid glassLensOverlay = new Grid
             {
-                Width = 8,
-                Height = 8,
+                Width = 84,
+                Height = 84,
+                IsHitTestVisible = false
+            };
+
+            LinearGradientBrush discRimBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1)
+            };
+            discRimBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(150, 255, 255, 255), 0.0));
+            discRimBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(24, 255, 255, 255), 0.5));
+            discRimBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(90, 195, 224, 255), 1.0));
+
+            glassLensOverlay.Children.Add(new Ellipse
+            {
+                Width = 84,
+                Height = 84,
+                Stroke = discRimBrush,
+                StrokeThickness = 1.3
+            });
+
+            LinearGradientBrush domeSheen = new LinearGradientBrush
+            {
+                StartPoint = new Point(0.15, 0),
+                EndPoint = new Point(0.75, 0.85)
+            };
+            domeSheen.GradientStops.Add(new GradientStop(WpfColor.FromArgb(52, 255, 255, 255), 0.0));
+            domeSheen.GradientStops.Add(new GradientStop(WpfColor.FromArgb(14, 225, 242, 255), 0.35));
+            domeSheen.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 0.62));
+
+            glassLensOverlay.Children.Add(new Ellipse
+            {
+                Width = 82,
+                Height = 82,
+                Fill = domeSheen
+            });
+
+            glassLensOverlay.Children.Add(new Ellipse
+            {
+                Width = 39,
+                Height = 39,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(12, 12, 14)),
-                Stroke = new SolidColorBrush(System.Windows.Media.Color.FromRgb(85, 85, 95)),
-                StrokeThickness = 1
-            };
-            _vinylDisc.Children.Add(spindle);
+                Stroke = discRimBrush,
+                StrokeThickness = 1.4
+            });
 
-            _rootContainer.Children.Add(_vinylDisc);
+            glassLensOverlay.Children.Add(new Ellipse
+            {
+                Width = 9,
+                Height = 9,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Fill = new SolidColorBrush(WpfColor.FromArgb(240, 12, 14, 18)),
+                Stroke = new SolidColorBrush(WpfColor.FromArgb(170, 220, 235, 255)),
+                StrokeThickness = 1.1
+            });
+
+            vinylWrapper.Children.Add(glassLensOverlay);
+            _rootContainer.Children.Add(vinylWrapper);
 
             Content = _rootContainer;
 
@@ -714,9 +1180,9 @@ namespace VinylNowPlaying
         {
             WpfContextMenu menu = new WpfContextMenu
             {
-                Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(24, 24, 28)),
-                Foreground = System.Windows.Media.Brushes.White,
-                BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(50, 50, 60)),
+                Background = new SolidColorBrush(WpfColor.FromRgb(22, 24, 30)),
+                Foreground = WpfBrushes.White,
+                BorderBrush = new SolidColorBrush(WpfColor.FromRgb(64, 72, 88)),
                 BorderThickness = new Thickness(1)
             };
 
@@ -725,7 +1191,7 @@ namespace VinylNowPlaying
                 Header = "🚀 Автозагрузка (Папка Startup)",
                 IsCheckable = true,
                 IsChecked = Program.IsAutoStartEnabled(),
-                Foreground = System.Windows.Media.Brushes.White
+                Foreground = WpfBrushes.White
             };
             miAuto.Click += (s, e) =>
             {
@@ -733,17 +1199,17 @@ namespace VinylNowPlaying
             };
             menu.Items.Add(miAuto);
 
-            MenuItem miTest = new MenuItem { Header = "🎬 Тест анимации (Демо трек)", Foreground = System.Windows.Media.Brushes.White };
+            MenuItem miTest = new MenuItem { Header = "🎬 Тест анимации (Демо трек)", Foreground = WpfBrushes.White };
             miTest.Click += (s, e) => TriggerTestAnimation();
             menu.Items.Add(miTest);
 
-            MenuItem miReset = new MenuItem { Header = "📍 Сбросить позицию (в угол)", Foreground = System.Windows.Media.Brushes.White };
+            MenuItem miReset = new MenuItem { Header = "📍 Сбросить позицию (в угол)", Foreground = WpfBrushes.White };
             miReset.Click += (s, e) => ResetPosition();
             menu.Items.Add(miReset);
 
-            menu.Items.Add(new Separator { Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(45, 45, 52)) });
+            menu.Items.Add(new Separator { Background = new SolidColorBrush(WpfColor.FromRgb(48, 52, 64)) });
 
-            MenuItem miExit = new MenuItem { Header = "❌ Выход", Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(240, 100, 100)) };
+            MenuItem miExit = new MenuItem { Header = "❌ Выход", Foreground = new SolidColorBrush(WpfColor.FromRgb(245, 110, 118)) };
             miExit.Click += (s, e) => Application.Current.Shutdown();
             menu.Items.Add(miExit);
 
@@ -763,6 +1229,88 @@ namespace VinylNowPlaying
             Storyboard.SetTarget(spin, _vinylDisc);
             Storyboard.SetTargetProperty(spin, new PropertyPath("(UIElement.RenderTransform).(RotateTransform.Angle)"));
             _rotationStoryboard.Children.Add(spin);
+        }
+
+        private void PlayLiquidShimmer()
+        {
+            if (_shimmerTransform == null) return;
+            DoubleAnimation sweep = new DoubleAnimation
+            {
+                From = -140,
+                To = 360,
+                Duration = TimeSpan.FromMilliseconds(950),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
+            };
+            _shimmerTransform.BeginAnimation(TranslateTransform.XProperty, sweep);
+        }
+
+        private void AnimateGlassAccentColor(WpfColor accent)
+        {
+            Duration dur = new Duration(TimeSpan.FromMilliseconds(600));
+            _ambientGlowStop0.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(115, accent.R, accent.G, accent.B), dur));
+            _ambientGlowStop1.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(44, accent.R, accent.G, accent.B), dur));
+
+            WpfColor lightTint = WpfColor.FromRgb(
+                (byte)Math.Min(255, 165 + accent.R * 90 / 255),
+                (byte)Math.Min(255, 165 + accent.G * 90 / 255),
+                (byte)Math.Min(255, 165 + accent.B * 90 / 255));
+            _progressFillEndStop.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(lightTint, dur));
+            _progressGlowEffect.BeginAnimation(DropShadowEffect.ColorProperty, new ColorAnimation(accent, dur));
+        }
+
+        private WpfColor ExtractAccentColor(BitmapSource source)
+        {
+            try
+            {
+                TransformedBitmap scaled = new TransformedBitmap(source, new ScaleTransform(16.0 / source.PixelWidth, 16.0 / source.PixelHeight));
+                FormatConvertedBitmap bgra = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+                int width = bgra.PixelWidth;
+                int height = bgra.PixelHeight;
+                int stride = width * 4;
+                byte[] pixels = new byte[height * stride];
+                bgra.CopyPixels(pixels, stride, 0);
+
+                double bestScore = -1;
+                byte bestR = DefaultAccentColor.R;
+                byte bestG = DefaultAccentColor.G;
+                byte bestB = DefaultAccentColor.B;
+
+                for (int i = 0; i < pixels.Length; i += 4)
+                {
+                    byte b = pixels[i];
+                    byte g = pixels[i + 1];
+                    byte r = pixels[i + 2];
+                    byte a = pixels[i + 3];
+                    if (a < 128) continue;
+
+                    int max = Math.Max(r, Math.Max(g, b));
+                    int min = Math.Min(r, Math.Min(g, b));
+                    int chroma = max - min;
+                    double lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+
+                    if (lum < 0.14 || lum > 0.92) continue;
+
+                    double score = chroma * (1.0 - Math.Abs(lum - 0.58));
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestR = r;
+                        bestG = g;
+                        bestB = b;
+                    }
+                }
+
+                if (bestScore > 12)
+                {
+                    byte outR = (byte)Math.Min(255, (int)(bestR * 0.85 + 48));
+                    byte outG = (byte)Math.Min(255, (int)(bestG * 0.85 + 48));
+                    byte outB = (byte)Math.Min(255, (int)(bestB * 0.85 + 48));
+                    return WpfColor.FromRgb(outR, outG, outB);
+                }
+            }
+            catch { }
+
+            return DefaultAccentColor;
         }
 
         private void StartSpinning()
@@ -797,18 +1345,26 @@ namespace VinylNowPlaying
             {
                 From = 420,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(500),
+                Duration = TimeSpan.FromMilliseconds(540),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            slide.Completed += (s, e) =>
+            {
+                if (_isFlownIn)
+                    ShowBackdropBehindMain();
             };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
             StartSpinning();
             _smoothTimelineTimer.Start();
+            PlayLiquidShimmer();
         }
 
         public void FlyOut()
         {
             if (!_isFlownIn) return;
             _isFlownIn = false;
+
+            HideBackdrop();
 
             DoubleAnimation slide = new DoubleAnimation
             {
@@ -836,8 +1392,10 @@ namespace VinylNowPlaying
         public void ResetPosition()
         {
             Rect workArea = SystemParameters.WorkArea;
-            Left = workArea.Right - Width - 20;
-            Top = workArea.Bottom - Height - 20;
+            Left = workArea.Right - Width - 18;
+            Top = workArea.Bottom - Height - 18;
+            if (_isFlownIn)
+                ShowBackdropBehindMain();
         }
 
         public void SetTrackInfo(TrackInfo info)
@@ -846,6 +1404,8 @@ namespace VinylNowPlaying
             {
                 _txtTitle.Text = string.IsNullOrEmpty(info.Title) ? "Неизвестный трек" : info.Title;
                 _txtArtist.Text = string.IsNullOrEmpty(info.Artist) ? "Неизвестный автор" : info.Artist;
+
+                WpfColor accent = WpfColor.FromRgb(220, 62, 108);
 
                 if (info.ThumbnailBytes != null && info.ThumbnailBytes.Length > 0)
                 {
@@ -861,6 +1421,7 @@ namespace VinylNowPlaying
                             bi.Freeze();
                             _coverBrush.ImageSource = bi;
                             _coverLabel.Fill = _coverBrush;
+                            accent = ExtractAccentColor(bi);
                         }
                     }
                     catch
@@ -872,6 +1433,9 @@ namespace VinylNowPlaying
                 {
                     _coverLabel.Fill = _defaultCoverBrush;
                 }
+
+                AnimateGlassAccentColor(accent);
+                PlayLiquidShimmer();
 
                 _isPlaying = info.IsPlaying;
 
@@ -937,14 +1501,23 @@ namespace VinylNowPlaying
                 }
 
                 _txtTime.Text = string.Format("{0:mm\\:ss} / {1:mm\\:ss}", displayPos, _duration);
-                double maxWidth = 215;
+                double trackWidth = (_barTrack != null && _barTrack.ActualWidth > 0) ? _barTrack.ActualWidth : ProgressMaxWidth;
                 double fraction = Math.Max(0, Math.Min(1, displayPos.TotalSeconds / _duration.TotalSeconds));
-                _progressBarFill.Width = maxWidth * fraction;
+                double fillWidth = trackWidth * fraction;
+                _progressBarFill.Width = fillWidth;
+
+                if (_progressOrb != null)
+                {
+                    _progressOrb.Visibility = fillWidth > 2 ? Visibility.Visible : Visibility.Collapsed;
+                    _progressOrb.Margin = new Thickness(fillWidth - 3.25, 0, 0, 0);
+                }
             }
             else
             {
                 _txtTime.Text = "";
                 _progressBarFill.Width = 0;
+                if (_progressOrb != null)
+                    _progressOrb.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -980,6 +1553,8 @@ namespace VinylNowPlaying
         {
             _pollTimer.Stop();
             _smoothTimelineTimer.Stop();
+            if (_backdropWindow != null)
+                _backdropWindow.Close();
             base.OnClosed(e);
         }
     }
@@ -1051,7 +1626,6 @@ namespace VinylNowPlaying
                 return;
             }
 
-            // Ensure shortcut in Startup folder exists
             if (!IsAutoStartEnabled())
             {
                 SetAutoStart(true);
@@ -1105,7 +1679,7 @@ namespace VinylNowPlaying
             _trayIcon.Visible = true;
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.BackColor = System.Drawing.Color.FromArgb(28, 28, 32);
+            menu.BackColor = System.Drawing.Color.FromArgb(24, 26, 32);
             menu.ForeColor = System.Drawing.Color.White;
             menu.ShowImageMargin = false;
 
