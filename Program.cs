@@ -741,6 +741,8 @@ namespace VinylNowPlaying
         private bool _isFlownIn = false;
         private DispatcherTimer _pollTimer;
         private DispatcherTimer _smoothTimelineTimer;
+        private DispatcherTimer _flyOutGraceTimer;
+        private DispatcherTimer _lyricsHideGraceTimer;
         private MediaManager _media;
         private LyricsManager _lyricsManager = new LyricsManager();
         private CancellationTokenSource _lyricsCts;
@@ -773,6 +775,28 @@ namespace VinylNowPlaying
             _smoothTimelineTimer.Tick += (s, e) =>
             {
                 UpdateLiveTimeline();
+            };
+
+            _flyOutGraceTimer = new DispatcherTimer();
+            _flyOutGraceTimer.Interval = TimeSpan.FromSeconds(2.0);
+            _flyOutGraceTimer.Tick += (s, e) =>
+            {
+                _flyOutGraceTimer.Stop();
+                if (!_isPlaying)
+                {
+                    FlyOut();
+                }
+            };
+
+            _lyricsHideGraceTimer = new DispatcherTimer();
+            _lyricsHideGraceTimer.Interval = TimeSpan.FromSeconds(2.0);
+            _lyricsHideGraceTimer.Tick += (s, e) =>
+            {
+                _lyricsHideGraceTimer.Stop();
+                if (_currentLyrics == null || _currentLyrics.Lines == null || _currentLyrics.Lines.Count == 0)
+                {
+                    HideKaraokeCard(false);
+                }
             };
 
             Loaded += OnLoaded;
@@ -1555,6 +1579,9 @@ namespace VinylNowPlaying
                 return;
             }
 
+            if (_lyricsPanelShown && !immediate)
+                return;
+
             UpdateKaraokePlacement();
             _lyricsCard.Visibility = Visibility.Visible;
             _lyricsPanelShown = true;
@@ -1804,7 +1831,16 @@ namespace VinylNowPlaying
 
         public async void FlyIn()
         {
-            if (_isFlownIn || _isFlyingInPending) return;
+            _flyOutGraceTimer.Stop();
+
+            if (_isFlownIn)
+            {
+                ResumeSpinning();
+                _smoothTimelineTimer.Start();
+                return;
+            }
+
+            if (_isFlyingInPending) return;
             _isFlyingInPending = true;
 
             // Briefly wait (up to 380ms) for lyrics fetch so pill & karaoke can fly in together if lyrics exist
@@ -1846,6 +1882,7 @@ namespace VinylNowPlaying
 
         public void FlyOut()
         {
+            _flyOutGraceTimer.Stop();
             _isFlyingInPending = false;
             if (!_isFlownIn) return;
             _isFlownIn = false;
@@ -1867,6 +1904,19 @@ namespace VinylNowPlaying
                 }
             };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
+        }
+
+        private void ScheduleFlyOutWithGrace()
+        {
+            _isFlyingInPending = false;
+            PauseSpinning();
+            _smoothTimelineTimer.Stop();
+
+            if (_isFlownIn)
+            {
+                _flyOutGraceTimer.Stop();
+                _flyOutGraceTimer.Start();
+            }
         }
 
         public void ToggleVisibility()
@@ -1936,8 +1986,7 @@ namespace VinylNowPlaying
                 }
                 else
                 {
-                    FlyOut();
-                    PauseSpinning();
+                    ScheduleFlyOutWithGrace();
                 }
             });
         }
@@ -1955,15 +2004,19 @@ namespace VinylNowPlaying
             _currentLyrics = null;
             _lastActiveLyricIndex = -2;
 
-            // If pill is already visible on screen (switching from a song with lyrics to another), tuck old lyrics smoothly
+            // Keep existing karaoke panel visible for a 2s grace period while waiting for next track lyrics
             if (_isFlownIn && _lyricsPanelShown)
-                HideKaraokeCard(false);
+            {
+                _lyricsHideGraceTimer.Stop();
+                _lyricsHideGraceTimer.Start();
+            }
 
             LyricsData data = await _lyricsManager.FetchLyricsAsync(title, artist, duration, ct);
             if (ct.IsCancellationRequested) return;
 
             if (data != null && data.Lines != null && data.Lines.Count > 0)
             {
+                _lyricsHideGraceTimer.Stop();
                 _currentLyrics = data;
                 _lastActiveLyricIndex = -2;
                 UpdateKaraokeLine(GetEffectivePosition());
@@ -1987,9 +2040,7 @@ namespace VinylNowPlaying
                 }
                 else
                 {
-                    FlyOut();
-                    PauseSpinning();
-                    _smoothTimelineTimer.Stop();
+                    ScheduleFlyOutWithGrace();
                 }
             });
         }
@@ -2164,6 +2215,8 @@ namespace VinylNowPlaying
         {
             _pollTimer.Stop();
             _smoothTimelineTimer.Stop();
+            _flyOutGraceTimer.Stop();
+            _lyricsHideGraceTimer.Stop();
             if (_lyricsCts != null) _lyricsCts.Cancel();
             base.OnClosed(e);
         }
