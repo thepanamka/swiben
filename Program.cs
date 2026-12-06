@@ -722,6 +722,8 @@ namespace VinylNowPlaying
         private TextBlock _txtLyricNext;
         private bool _lyricsPanelShown = false;
         private bool _lyricsEnabled = true;
+        private bool _isFlyingInPending = false;
+        private Task _activeLyricsFetchTask = null;
 
         // Optical Brushes & Shimmer
         private GradientStop _ambientGlowStop0;
@@ -942,6 +944,7 @@ namespace VinylNowPlaying
             // 0. KARAOKE LIQUID GLASS CARD (EMERGES ABOVE OR BELOW PILL)
             // =========================================================
             BuildKaraokeCard();
+            Panel.SetZIndex(_lyricsCard, 1);
             Grid.SetRow(_lyricsCard, 0);
             _rootContainer.Children.Add(_lyricsCard);
 
@@ -955,6 +958,7 @@ namespace VinylNowPlaying
                 Background = WpfBrushes.Transparent,
                 ClipToBounds = false
             };
+            Panel.SetZIndex(pillContainer, 2);
             Grid.SetRow(pillContainer, 1);
 
             _capsuleCard = new Border
@@ -1543,55 +1547,73 @@ namespace VinylNowPlaying
             }
         }
 
-        private void ShowKaraokeCard()
+        private void ShowKaraokeCard(bool immediate)
         {
-            if (!_lyricsEnabled || !_isFlownIn || _currentLyrics == null || _currentLyrics.Lines.Count == 0)
+            if (!_lyricsEnabled || _currentLyrics == null || _currentLyrics.Lines.Count == 0)
             {
-                HideKaraokeCard();
+                HideKaraokeCard(immediate);
                 return;
             }
-            if (_lyricsPanelShown) return;
-            _lyricsPanelShown = true;
 
             UpdateKaraokePlacement();
             _lyricsCard.Visibility = Visibility.Visible;
+            _lyricsPanelShown = true;
+
+            if (immediate)
+            {
+                _lyricsSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                _lyricsCard.BeginAnimation(UIElement.OpacityProperty, null);
+                _lyricsSlideTransform.Y = 0;
+                _lyricsCard.Opacity = 1;
+                return;
+            }
 
             bool isBelow = Grid.GetRow(_lyricsCard) == 2;
             DoubleAnimation slideY = new DoubleAnimation
             {
-                From = isBelow ? -18 : 18,
+                From = isBelow ? -72 : 72,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(360),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                Duration = TimeSpan.FromMilliseconds(520),
+                EasingFunction = new QuinticEase { EasingMode = EasingMode.EaseOut }
             };
             DoubleAnimation fadeIn = new DoubleAnimation
             {
                 From = 0,
                 To = 1,
-                Duration = TimeSpan.FromMilliseconds(300)
+                Duration = TimeSpan.FromMilliseconds(360),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             _lyricsSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideY);
             _lyricsCard.BeginAnimation(UIElement.OpacityProperty, fadeIn);
         }
 
-        private void HideKaraokeCard()
+        private void HideKaraokeCard(bool immediate)
         {
-            if (!_lyricsPanelShown) return;
+            if (!_lyricsPanelShown && _lyricsCard.Visibility == Visibility.Collapsed) return;
             _lyricsPanelShown = false;
+
+            if (immediate)
+            {
+                _lyricsSlideTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                _lyricsCard.BeginAnimation(UIElement.OpacityProperty, null);
+                _lyricsCard.Opacity = 0;
+                _lyricsCard.Visibility = Visibility.Collapsed;
+                return;
+            }
 
             bool isBelow = Grid.GetRow(_lyricsCard) == 2;
             DoubleAnimation slideY = new DoubleAnimation
             {
                 From = 0,
-                To = isBelow ? -16 : 16,
-                Duration = TimeSpan.FromMilliseconds(260),
+                To = isBelow ? -72 : 72,
+                Duration = TimeSpan.FromMilliseconds(340),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
             };
             DoubleAnimation fadeOut = new DoubleAnimation
             {
                 From = _lyricsCard.Opacity,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(240)
+                Duration = TimeSpan.FromMilliseconds(260)
             };
             fadeOut.Completed += (s, e) =>
             {
@@ -1622,8 +1644,8 @@ namespace VinylNowPlaying
             miLyrics.Click += (s, e) =>
             {
                 _lyricsEnabled = miLyrics.IsChecked;
-                if (_lyricsEnabled) ShowKaraokeCard();
-                else HideKaraokeCard();
+                if (_lyricsEnabled && _isFlownIn) ShowKaraokeCard(false);
+                else HideKaraokeCard(false);
             };
             menu.Items.Add(miLyrics);
 
@@ -1780,33 +1802,53 @@ namespace VinylNowPlaying
             catch { }
         }
 
-        public void FlyIn()
+        public async void FlyIn()
         {
-            if (_isFlownIn) return;
+            if (_isFlownIn || _isFlyingInPending) return;
+            _isFlyingInPending = true;
+
+            // Briefly wait (up to 380ms) for lyrics fetch so pill & karaoke can fly in together if lyrics exist
+            if (_lyricsEnabled && _currentLyrics == null && _activeLyricsFetchTask != null && !_activeLyricsFetchTask.IsCompleted)
+            {
+                try
+                {
+                    await Task.WhenAny(_activeLyricsFetchTask, Task.Delay(380));
+                }
+                catch { }
+            }
+
+            if (!_isFlyingInPending) return;
+            _isFlyingInPending = false;
             _isFlownIn = true;
+
+            if (_lyricsEnabled && _currentLyrics != null && _currentLyrics.Lines.Count > 0)
+            {
+                // Prepare karaoke card immediately so both fly in together from the right
+                ShowKaraokeCard(true);
+            }
+            else
+            {
+                HideKaraokeCard(true);
+            }
 
             DoubleAnimation slide = new DoubleAnimation
             {
                 From = 420,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(540),
+                Duration = TimeSpan.FromMilliseconds(520),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
             StartSpinning();
             _smoothTimelineTimer.Start();
             PlayLiquidShimmer();
-
-            if (_currentLyrics != null && _currentLyrics.Lines.Count > 0)
-                ShowKaraokeCard();
         }
 
         public void FlyOut()
         {
+            _isFlyingInPending = false;
             if (!_isFlownIn) return;
             _isFlownIn = false;
-
-            HideKaraokeCard();
 
             DoubleAnimation slide = new DoubleAnimation
             {
@@ -1817,8 +1859,12 @@ namespace VinylNowPlaying
             };
             slide.Completed += (s, e) =>
             {
-                PauseSpinning();
-                _smoothTimelineTimer.Stop();
+                if (!_isFlownIn)
+                {
+                    PauseSpinning();
+                    _smoothTimelineTimer.Stop();
+                    HideKaraokeCard(true);
+                }
             };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
         }
@@ -1880,6 +1926,9 @@ namespace VinylNowPlaying
 
                 _isPlaying = info.IsPlaying;
 
+                // Start lyrics fetch BEFORE FlyIn so FlyIn can synchronize with it
+                _activeLyricsFetchTask = StartLyricsFetchAsync(info.Title, info.Artist, info.Duration);
+
                 if (info.IsPlaying)
                 {
                     FlyIn();
@@ -1890,13 +1939,10 @@ namespace VinylNowPlaying
                     FlyOut();
                     PauseSpinning();
                 }
-
-                // Fetch synced karaoke lyrics in background
-                StartLyricsFetch(info.Title, info.Artist, info.Duration);
             });
         }
 
-        private async void StartLyricsFetch(string title, string artist, TimeSpan duration)
+        private async Task StartLyricsFetchAsync(string title, string artist, TimeSpan duration)
         {
             if (_lyricsCts != null)
             {
@@ -1908,7 +1954,10 @@ namespace VinylNowPlaying
 
             _currentLyrics = null;
             _lastActiveLyricIndex = -2;
-            HideKaraokeCard();
+
+            // If pill is already visible on screen (switching from a song with lyrics to another), tuck old lyrics smoothly
+            if (_isFlownIn && _lyricsPanelShown)
+                HideKaraokeCard(false);
 
             LyricsData data = await _lyricsManager.FetchLyricsAsync(title, artist, duration, ct);
             if (ct.IsCancellationRequested) return;
@@ -1918,8 +1967,9 @@ namespace VinylNowPlaying
                 _currentLyrics = data;
                 _lastActiveLyricIndex = -2;
                 UpdateKaraokeLine(GetEffectivePosition());
+                // If the pill is already on screen (e.g. previous song had no lyrics), emerge out of the pill!
                 if (_isFlownIn && _lyricsEnabled)
-                    ShowKaraokeCard();
+                    ShowKaraokeCard(false);
             }
         }
 
@@ -2031,22 +2081,39 @@ namespace VinylNowPlaying
             _txtLyricPrev.Visibility = string.IsNullOrEmpty(prevText) ? Visibility.Collapsed : Visibility.Visible;
             _txtLyricNext.Visibility = string.IsNullOrEmpty(nextText) ? Visibility.Collapsed : Visibility.Visible;
 
-            // Smooth Yandex Music-style upward roll animation
+            // Smooth, gentle Yandex Music-style upward glide & crossfade
             DoubleAnimation roll = new DoubleAnimation
             {
-                From = 10,
+                From = 22,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(260),
+                Duration = TimeSpan.FromMilliseconds(480),
+                EasingFunction = new QuinticEase { EasingMode = EasingMode.EaseOut }
+            };
+            DoubleAnimation fadePrev = new DoubleAnimation
+            {
+                From = 0.4,
+                To = 1.0,
+                Duration = TimeSpan.FromMilliseconds(420),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
-            DoubleAnimation fade = new DoubleAnimation
+            DoubleAnimation fadeCurr = new DoubleAnimation
             {
-                From = 0.45,
+                From = 0.3,
                 To = 1.0,
-                Duration = TimeSpan.FromMilliseconds(240)
+                Duration = TimeSpan.FromMilliseconds(440),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            DoubleAnimation fadeNext = new DoubleAnimation
+            {
+                From = 0.1,
+                To = 1.0,
+                Duration = TimeSpan.FromMilliseconds(480),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             _lyricsScrollTransform.BeginAnimation(TranslateTransform.YProperty, roll);
-            _txtLyricCurr.BeginAnimation(UIElement.OpacityProperty, fade);
+            _txtLyricPrev.BeginAnimation(UIElement.OpacityProperty, fadePrev);
+            _txtLyricCurr.BeginAnimation(UIElement.OpacityProperty, fadeCurr);
+            _txtLyricNext.BeginAnimation(UIElement.OpacityProperty, fadeNext);
         }
 
         public void TriggerTestAnimation()
@@ -2077,9 +2144,10 @@ namespace VinylNowPlaying
             };
             _lastActiveLyricIndex = -2;
             SetTimeline(demo.Position, demo.Duration);
+            _activeLyricsFetchTask = Task.FromResult(true);
             FlyIn();
             ResumeSpinning();
-            ShowKaraokeCard();
+            if (_isFlownIn) ShowKaraokeCard(true);
         }
 
         private async void OnLoaded(object sender, RoutedEventArgs e)
