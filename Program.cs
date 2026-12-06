@@ -944,7 +944,7 @@ namespace VinylNowPlaying
             // 0. KARAOKE LIQUID GLASS CARD (EMERGES ABOVE OR BELOW PILL)
             // =========================================================
             BuildKaraokeCard();
-            Panel.SetZIndex(_lyricsCard, 1);
+            System.Windows.Controls.Panel.SetZIndex(_lyricsCard, 1);
             Grid.SetRow(_lyricsCard, 0);
             _rootContainer.Children.Add(_lyricsCard);
 
@@ -958,7 +958,7 @@ namespace VinylNowPlaying
                 Background = WpfBrushes.Transparent,
                 ClipToBounds = false
             };
-            Panel.SetZIndex(pillContainer, 2);
+            System.Windows.Controls.Panel.SetZIndex(pillContainer, 2);
             Grid.SetRow(pillContainer, 1);
 
             _capsuleCard = new Border
