@@ -1,12 +1,17 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Forms;
@@ -53,8 +58,308 @@ namespace VinylNowPlaying
         }
     }
 
+    public class LyricLine
+    {
+        public TimeSpan Time { get; set; }
+        public string Text { get; set; }
+    }
+
+    public class LyricsData
+    {
+        public List<LyricLine> Lines { get; set; }
+        public bool IsSynced { get; set; }
+        public string Source { get; set; }
+    }
+
     // ==========================================
-    // 2. WINDOWS MEDIA SESSION MANAGER (GSMTC)
+    // 2. LYRICS MANAGER (LRCLIB + LYRICS.OVH)
+    // ==========================================
+    public class LyricsManager
+    {
+        private readonly Dictionary<string, LyricsData> _cache = new Dictionary<string, LyricsData>();
+        private readonly object _cacheLock = new object();
+
+        static LyricsManager()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+            }
+            catch { }
+        }
+
+        public async Task<LyricsData> FetchLyricsAsync(string title, string artist, TimeSpan duration, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(title) || title == "Неизвестный трек")
+                return null;
+
+            string key = (title ?? "").Trim().ToLowerInvariant() + "___" + (artist ?? "").Trim().ToLowerInvariant();
+            lock (_cacheLock)
+            {
+                LyricsData cached;
+                if (_cache.TryGetValue(key, out cached))
+                    return cached;
+            }
+
+            string cleanTitle = CleanTrackTitle(title);
+            string cleanArtist = CleanArtistName(artist);
+
+            LyricsData result = null;
+
+            try
+            {
+                // 1. LRCLIB exact get
+                if (!string.IsNullOrWhiteSpace(cleanArtist) && cleanArtist != "Неизвестный исполнитель")
+                {
+                    string url = "https://lrclib.net/api/get?artist_name=" + Uri.EscapeDataString(cleanArtist)
+                               + "&track_name=" + Uri.EscapeDataString(cleanTitle);
+                    if (duration.TotalSeconds > 10)
+                        url += "&duration=" + ((int)Math.Round(duration.TotalSeconds)).ToString();
+
+                    string json = await HttpGetAsync(url, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(json))
+                    {
+                        result = ParseLrcLibSingle(json, duration);
+                    }
+                }
+
+                if (ct.IsCancellationRequested) return null;
+
+                // 2. LRCLIB search fallback
+                if (result == null || result.Lines.Count == 0)
+                {
+                    string query = (cleanArtist == "Неизвестный исполнитель" ? "" : cleanArtist + " ") + cleanTitle;
+                    string searchUrl = "https://lrclib.net/api/search?q=" + Uri.EscapeDataString(query.Trim());
+                    string searchJson = await HttpGetAsync(searchUrl, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(searchJson))
+                    {
+                        result = ParseLrcLibSearch(searchJson, duration);
+                    }
+                }
+
+                if (ct.IsCancellationRequested) return null;
+
+                // 3. Lyrics.ovh plain lyrics fallback
+                if ((result == null || result.Lines.Count == 0) && !string.IsNullOrWhiteSpace(cleanArtist) && cleanArtist != "Неизвестный исполнитель")
+                {
+                    string ovhUrl = "https://api.lyrics.ovh/v1/" + Uri.EscapeDataString(cleanArtist) + "/" + Uri.EscapeDataString(cleanTitle);
+                    string ovhJson = await HttpGetAsync(ovhUrl, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(ovhJson))
+                    {
+                        result = ParseLyricsOvh(ovhJson, duration);
+                    }
+                }
+            }
+            catch { }
+
+            if (result != null && result.Lines.Count > 0)
+            {
+                lock (_cacheLock)
+                {
+                    _cache[key] = result;
+                }
+            }
+
+            return result;
+        }
+
+        private async Task<string> HttpGetAsync(string url, CancellationToken ct)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 5000;
+                req.ReadWriteTimeout = 5000;
+                req.UserAgent = "SwibenVinylWidget/1.0 (https://github.com/thepanamka/swiben)";
+                req.Accept = "application/json";
+
+                using (ct.Register(() => { try { req.Abort(); } catch { } }))
+                using (HttpWebResponse resp = (HttpWebResponse)await req.GetResponseAsync().ConfigureAwait(false))
+                using (Stream stream = resp.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    return await reader.ReadToEndAsync().ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private LyricsData ParseLrcLibSingle(string json, TimeSpan duration)
+        {
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> dict = ser.DeserializeObject(json) as Dictionary<string, object>;
+                if (dict == null) return null;
+
+                string synced = dict.ContainsKey("syncedLyrics") ? dict["syncedLyrics"] as string : null;
+                string plain = dict.ContainsKey("plainLyrics") ? dict["plainLyrics"] as string : null;
+
+                if (!string.IsNullOrWhiteSpace(synced))
+                {
+                    List<LyricLine> lines = ParseLrcText(synced);
+                    if (lines.Count > 0)
+                        return new LyricsData { Lines = lines, IsSynced = true, Source = "LRCLIB" };
+                }
+
+                if (!string.IsNullOrWhiteSpace(plain))
+                {
+                    List<LyricLine> lines = DistributePlainLyrics(plain, duration);
+                    if (lines.Count > 0)
+                        return new LyricsData { Lines = lines, IsSynced = false, Source = "LRCLIB" };
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private LyricsData ParseLrcLibSearch(string json, TimeSpan duration)
+        {
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                object[] items = ser.DeserializeObject(json) as object[];
+                if (items == null || items.Length == 0) return null;
+
+                // Prefer first item with syncedLyrics
+                Dictionary<string, object> plainFallback = null;
+                foreach (object item in items)
+                {
+                    Dictionary<string, object> dict = item as Dictionary<string, object>;
+                    if (dict == null) continue;
+
+                    string synced = dict.ContainsKey("syncedLyrics") ? dict["syncedLyrics"] as string : null;
+                    if (!string.IsNullOrWhiteSpace(synced))
+                    {
+                        List<LyricLine> lines = ParseLrcText(synced);
+                        if (lines.Count > 0)
+                            return new LyricsData { Lines = lines, IsSynced = true, Source = "LRCLIB" };
+                    }
+
+                    if (plainFallback == null && dict.ContainsKey("plainLyrics") && !string.IsNullOrWhiteSpace(dict["plainLyrics"] as string))
+                    {
+                        plainFallback = dict;
+                    }
+                }
+
+                if (plainFallback != null)
+                {
+                    List<LyricLine> lines = DistributePlainLyrics(plainFallback["plainLyrics"] as string, duration);
+                    if (lines.Count > 0)
+                        return new LyricsData { Lines = lines, IsSynced = false, Source = "LRCLIB" };
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private LyricsData ParseLyricsOvh(string json, TimeSpan duration)
+        {
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> dict = ser.DeserializeObject(json) as Dictionary<string, object>;
+                if (dict == null) return null;
+                string plain = dict.ContainsKey("lyrics") ? dict["lyrics"] as string : null;
+                if (!string.IsNullOrWhiteSpace(plain))
+                {
+                    List<LyricLine> lines = DistributePlainLyrics(plain, duration);
+                    if (lines.Count > 0)
+                        return new LyricsData { Lines = lines, IsSynced = false, Source = "Lyrics.ovh" };
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static List<LyricLine> ParseLrcText(string lrc)
+        {
+            List<LyricLine> result = new List<LyricLine>();
+            if (string.IsNullOrWhiteSpace(lrc)) return result;
+
+            Regex timeRegex = new Regex(@"\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]");
+            string[] rawLines = lrc.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+
+            foreach (string rawLine in rawLines)
+            {
+                MatchCollection matches = timeRegex.Matches(rawLine);
+                if (matches.Count == 0) continue;
+
+                string text = timeRegex.Replace(rawLine, "").Trim();
+                if (string.IsNullOrWhiteSpace(text))
+                    text = "♪  ♪  ♪";
+
+                foreach (Match m in matches)
+                {
+                    int mins = int.Parse(m.Groups[1].Value);
+                    int secs = int.Parse(m.Groups[2].Value);
+                    int ms = 0;
+                    if (m.Groups[3].Success)
+                    {
+                        string frac = m.Groups[3].Value;
+                        if (frac.Length == 1) ms = int.Parse(frac) * 100;
+                        else if (frac.Length == 2) ms = int.Parse(frac) * 10;
+                        else ms = int.Parse(frac.Substring(0, 3));
+                    }
+                    TimeSpan t = new TimeSpan(0, 0, mins, secs, ms);
+                    result.Add(new LyricLine { Time = t, Text = text });
+                }
+            }
+
+            result.Sort((a, b) => a.Time.CompareTo(b.Time));
+            return result;
+        }
+
+        private List<LyricLine> DistributePlainLyrics(string plain, TimeSpan duration)
+        {
+            List<LyricLine> result = new List<LyricLine>();
+            string[] raw = plain.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> nonEmpty = new List<string>();
+            foreach (string s in raw)
+            {
+                string trimmed = s.Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                    nonEmpty.Add(trimmed);
+            }
+            if (nonEmpty.Count == 0) return result;
+
+            double totalSec = duration.TotalSeconds > 15 ? duration.TotalSeconds - 5 : nonEmpty.Count * 3.2;
+            double step = totalSec / nonEmpty.Count;
+            for (int i = 0; i < nonEmpty.Count; i++)
+            {
+                result.Add(new LyricLine
+                {
+                    Time = TimeSpan.FromSeconds(2.0 + i * step),
+                    Text = nonEmpty[i]
+                });
+            }
+            return result;
+        }
+
+        private string CleanTrackTitle(string title)
+        {
+            if (string.IsNullOrEmpty(title)) return "";
+            string s = Regex.Replace(title, @"\s*[\(\[]\s*(feat\.?|ft\.?|official\s*(video|audio|music\s*video)|lyrics?|prod\.?.*?|slowed.*?|reverb.*?)\s*[\)\]]", "", RegexOptions.IgnoreCase);
+            return s.Trim();
+        }
+
+        private string CleanArtistName(string artist)
+        {
+            if (string.IsNullOrEmpty(artist)) return "";
+            // Take primary artist if comma-separated (e.g. "Aarne, Toxi$, OG Buda" -> "Aarne")
+            int comma = artist.IndexOf(',');
+            if (comma > 0)
+                return artist.Substring(0, comma).Trim();
+            return artist.Trim();
+        }
+    }
+
+    // ==========================================
+    // 3. WINDOWS MEDIA SESSION MANAGER (GSMTC)
     // ==========================================
     public class MediaManager
     {
@@ -204,7 +509,6 @@ namespace VinylNowPlaying
                     string friendlyApp = CleanAppId(appId);
                     string key = title + "___" + artist;
 
-                    // Timeline calculation with LastUpdatedTime interpolation
                     TimeSpan position = TimeSpan.Zero;
                     TimeSpan duration = TimeSpan.Zero;
                     try
@@ -354,7 +658,7 @@ namespace VinylNowPlaying
     }
 
     // ==========================================
-    // 3. MAIN LIQUID GLASS OVERLAY WINDOW
+    // 4. MAIN LIQUID GLASS OVERLAY WINDOW + KARAOKE
     // ==========================================
     public class MainWindow : Window
     {
@@ -363,11 +667,18 @@ namespace VinylNowPlaying
         private const int WS_EX_NOACTIVATE = 0x08000000;
 
         private const double WindowWidth = 358.0;
-        private const double WindowHeight = 104.0;
+        private const double PillSlotHeight = 96.0;
+        private const double LyricsSlotHeight = 110.0;
+        private const double WindowHeight = PillSlotHeight + LyricsSlotHeight; // 206
+
         private const double CapsuleLeft = 50.0;
         private const double CapsuleWidth = 290.0;
         private const double CapsuleHeight = 74.0;
         private const double CapsuleRadius = 37.0;
+
+        private const double LyricsCardHeight = 104.0;
+        private const double LyricsCardRadius = 24.0;
+
         private const double VinylLeft = 18.0;
         private const double VinylSize = 84.0;
         private const double ProgressMaxWidth = 214.0;
@@ -381,7 +692,12 @@ namespace VinylNowPlaying
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
         private Grid _rootContainer;
+        private RowDefinition _topLyricsRow;
+        private RowDefinition _pillRow;
+        private RowDefinition _bottomLyricsRow;
         private TranslateTransform _slideTransform;
+
+        // Pill Elements
         private Border _capsuleCard;
         private Grid _vinylDisc;
         private RotateTransform _vinylRotation;
@@ -396,9 +712,22 @@ namespace VinylNowPlaying
         private Border _progressBarFill;
         private Ellipse _progressOrb;
 
-        // Liquid Glass optical brushes & animation transforms
+        // Karaoke Liquid Glass Panel Elements
+        private Border _lyricsCard;
+        private TranslateTransform _lyricsSlideTransform;
+        private StackPanel _lyricsLinesHost;
+        private TranslateTransform _lyricsScrollTransform;
+        private TextBlock _txtLyricPrev;
+        private TextBlock _txtLyricCurr;
+        private TextBlock _txtLyricNext;
+        private bool _lyricsPanelShown = false;
+        private bool _lyricsEnabled = true;
+
+        // Optical Brushes & Shimmer
         private GradientStop _ambientGlowStop0;
         private GradientStop _ambientGlowStop1;
+        private GradientStop _lyricsGlowStop0;
+        private GradientStop _lyricsGlowStop1;
         private GradientStop _progressFillEndStop;
         private DropShadowEffect _progressGlowEffect;
         private TranslateTransform _shimmerTransform;
@@ -411,6 +740,10 @@ namespace VinylNowPlaying
         private DispatcherTimer _pollTimer;
         private DispatcherTimer _smoothTimelineTimer;
         private MediaManager _media;
+        private LyricsManager _lyricsManager = new LyricsManager();
+        private CancellationTokenSource _lyricsCts;
+        private LyricsData _currentLyrics;
+        private int _lastActiveLyricIndex = -2;
 
         // Smooth live timeline tracking
         private TimeSpan _currentPosition = TimeSpan.Zero;
@@ -496,7 +829,6 @@ namespace VinylNowPlaying
 
             _frostNoiseBrush = CreateFrostNoiseBrush();
 
-            // Clean crimson-rose vinyl center label with delicate concentric accent & note tucked cleanly below spindle
             Grid defGrid = new Grid { Width = 48, Height = 48 };
             Ellipse bg = new Ellipse
             {
@@ -555,6 +887,21 @@ namespace VinylNowPlaying
             };
         }
 
+        private LinearGradientBrush CreateFresnelBorderBrush()
+        {
+            LinearGradientBrush b = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 1)
+            };
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(220, 255, 255, 255), 0.00));
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(108, 212, 234, 255), 0.24));
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(32, 255, 255, 255), 0.50));
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(56, 160, 200, 255), 0.78));
+            b.GradientStops.Add(new GradientStop(WpfColor.FromArgb(155, 222, 240, 255), 1.00));
+            return b;
+        }
+
         private void BuildUI()
         {
             _slideTransform = new TranslateTransform(420, 0);
@@ -568,6 +915,13 @@ namespace VinylNowPlaying
                 ClipToBounds = false
             };
 
+            _topLyricsRow = new RowDefinition { Height = new GridLength(LyricsSlotHeight) };
+            _pillRow = new RowDefinition { Height = new GridLength(PillSlotHeight) };
+            _bottomLyricsRow = new RowDefinition { Height = new GridLength(0) };
+            _rootContainer.RowDefinitions.Add(_topLyricsRow);
+            _rootContainer.RowDefinitions.Add(_pillRow);
+            _rootContainer.RowDefinitions.Add(_bottomLyricsRow);
+
             _rootContainer.MouseLeftButtonDown += (s, e) =>
             {
                 if (e.ClickCount == 2)
@@ -578,24 +932,30 @@ namespace VinylNowPlaying
                 if (e.ButtonState == MouseButtonState.Pressed)
                 {
                     DragMove();
+                    UpdateKaraokePlacement();
                 }
             };
 
             _rootContainer.ContextMenu = CreateContextMenu();
 
             // =========================================================
-            // 1. LIQUID GLASS PILL CAPSULE
+            // 0. KARAOKE LIQUID GLASS CARD (EMERGES ABOVE OR BELOW PILL)
             // =========================================================
-            LinearGradientBrush fresnelBorderBrush = new LinearGradientBrush
+            BuildKaraokeCard();
+            Grid.SetRow(_lyricsCard, 0);
+            _rootContainer.Children.Add(_lyricsCard);
+
+            // =========================================================
+            // 1. PILL SLOT CONTAINER
+            // =========================================================
+            Grid pillContainer = new Grid
             {
-                StartPoint = new Point(0, 0),
-                EndPoint = new Point(1, 1)
+                Width = WindowWidth,
+                Height = PillSlotHeight,
+                Background = WpfBrushes.Transparent,
+                ClipToBounds = false
             };
-            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(220, 255, 255, 255), 0.00));
-            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(108, 212, 234, 255), 0.24));
-            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(32, 255, 255, 255), 0.50));
-            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(56, 160, 200, 255), 0.78));
-            fresnelBorderBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(155, 222, 240, 255), 1.00));
+            Grid.SetRow(pillContainer, 1);
 
             _capsuleCard = new Border
             {
@@ -605,7 +965,7 @@ namespace VinylNowPlaying
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(CapsuleLeft, 0, 0, 0),
                 CornerRadius = new CornerRadius(CapsuleRadius),
-                BorderBrush = fresnelBorderBrush,
+                BorderBrush = CreateFresnelBorderBrush(),
                 BorderThickness = new Thickness(1.4),
                 Effect = new DropShadowEffect
                 {
@@ -617,13 +977,12 @@ namespace VinylNowPlaying
                 }
             };
 
-            // Inner clipped container so all glass optics conform seamlessly to the pill silhouette
             Grid glassClipRoot = new Grid
             {
                 Clip = new RectangleGeometry(new Rect(0, 0, CapsuleWidth - 2.8, CapsuleHeight - 2.8), CapsuleRadius - 1.4, CapsuleRadius - 1.4)
             };
 
-            // Layer 1: Translucent dark smoked liquid glass body (self-contained, zero rectangular backdrop bleed)
+            // Smoked Liquid Glass Base
             LinearGradientBrush smokedGlassBg = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
@@ -632,14 +991,9 @@ namespace VinylNowPlaying
             smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(178, 22, 26, 36), 0.0));
             smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(196, 13, 15, 23), 0.55));
             smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(208, 9, 11, 17), 1.0));
+            glassClipRoot.Children.Add(new Border { Background = smokedGlassBg, IsHitTestVisible = false });
 
-            glassClipRoot.Children.Add(new Border
-            {
-                Background = smokedGlassBg,
-                IsHitTestVisible = false
-            });
-
-            // Layer 2: Adaptive album-cover chromatic refraction aura (radiates from vinyl side)
+            // Adaptive Album-Cover Chromatic Refraction
             _ambientGlowStop0 = new GradientStop(WpfColor.FromArgb(100, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.0);
             _ambientGlowStop1 = new GradientStop(WpfColor.FromArgb(38, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.45);
             RadialGradientBrush ambientRefraction = new RadialGradientBrush
@@ -652,14 +1006,9 @@ namespace VinylNowPlaying
             ambientRefraction.GradientStops.Add(_ambientGlowStop0);
             ambientRefraction.GradientStops.Add(_ambientGlowStop1);
             ambientRefraction.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 0, 0, 0), 1.0));
+            glassClipRoot.Children.Add(new Border { Background = ambientRefraction, IsHitTestVisible = false });
 
-            glassClipRoot.Children.Add(new Border
-            {
-                Background = ambientRefraction,
-                IsHitTestVisible = false
-            });
-
-            // Secondary cool ice-tint reflection on top-right
+            // Secondary cool ice-tint reflection
             RadialGradientBrush coolCaustic = new RadialGradientBrush
             {
                 Center = new Point(0.88, 0.14),
@@ -671,14 +1020,10 @@ namespace VinylNowPlaying
             coolCaustic.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 185, 224, 255), 1.0));
             glassClipRoot.Children.Add(new Border { Background = coolCaustic, IsHitTestVisible = false });
 
-            // Layer 3: Frosted micro-grain layer
-            glassClipRoot.Children.Add(new Border
-            {
-                Background = _frostNoiseBrush,
-                IsHitTestVisible = false
-            });
+            // Frosted micro-grain
+            glassClipRoot.Children.Add(new Border { Background = _frostNoiseBrush, IsHitTestVisible = false });
 
-            // Layer 4: Smooth full-width top glass meniscus (curved overhead sheen, clipped cleanly by pill)
+            // Top glass meniscus
             LinearGradientBrush topMeniscusBrush = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
@@ -687,7 +1032,6 @@ namespace VinylNowPlaying
             topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(74, 255, 255, 255), 0.00));
             topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(24, 232, 245, 255), 0.44));
             topMeniscusBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 1.00));
-
             glassClipRoot.Children.Add(new Border
             {
                 Height = 35,
@@ -696,7 +1040,7 @@ namespace VinylNowPlaying
                 IsHitTestVisible = false
             });
 
-            // Subtle bottom internal caustic bounce
+            // Bottom internal caustic bounce
             LinearGradientBrush bottomBounceBrush = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
@@ -704,7 +1048,6 @@ namespace VinylNowPlaying
             };
             bottomBounceBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 200, 228, 255), 0.0));
             bottomBounceBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(28, 200, 228, 255), 1.0));
-
             glassClipRoot.Children.Add(new Border
             {
                 Height = 16,
@@ -713,7 +1056,7 @@ namespace VinylNowPlaying
                 IsHitTestVisible = false
             });
 
-            // Layer 5: Animated liquid specular shimmer beam
+            // Animated liquid specular shimmer beam
             _shimmerTransform = new TranslateTransform(-140, 0);
             LinearGradientBrush shimmerBrush = new LinearGradientBrush
             {
@@ -723,8 +1066,7 @@ namespace VinylNowPlaying
             shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 0.0));
             shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(54, 235, 248, 255), 0.5));
             shimmerBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 1.0));
-
-            Border shimmerBeam = new Border
+            glassClipRoot.Children.Add(new Border
             {
                 Width = 96,
                 Height = 120,
@@ -740,10 +1082,9 @@ namespace VinylNowPlaying
                         _shimmerTransform
                     }
                 }
-            };
-            glassClipRoot.Children.Add(shimmerBeam);
+            });
 
-            // Layer 6: Inner 3D glass bevel highlight rim
+            // Inner 3D glass bevel
             LinearGradientBrush innerBevelBrush = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
@@ -752,7 +1093,6 @@ namespace VinylNowPlaying
             innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(92, 255, 255, 255), 0.0));
             innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(14, 255, 255, 255), 0.45));
             innerBevelBrush.GradientStops.Add(new GradientStop(WpfColor.FromArgb(40, 195, 224, 255), 1.0));
-
             glassClipRoot.Children.Add(new Border
             {
                 Margin = new Thickness(0.5),
@@ -762,7 +1102,7 @@ namespace VinylNowPlaying
                 IsHitTestVisible = false
             });
 
-            // Layer 7: Metadata (Title, Artist, Liquid Progress Timeline)
+            // Metadata (Title, Artist, Liquid Progress Timeline)
             Grid metaGrid = new Grid
             {
                 Margin = new Thickness(58, 9, 18, 8)
@@ -808,7 +1148,6 @@ namespace VinylNowPlaying
             Grid.SetRow(_txtArtist, 1);
             metaGrid.Children.Add(_txtArtist);
 
-            // Liquid Glass Timeline Bar + Glowing Playhead Orb + Time
             Grid progContainer = new Grid
             {
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -897,7 +1236,7 @@ namespace VinylNowPlaying
 
             glassClipRoot.Children.Add(metaGrid);
             _capsuleCard.Child = glassClipRoot;
-            _rootContainer.Children.Add(_capsuleCard);
+            pillContainer.Children.Add(_capsuleCard);
 
             // =========================================================
             // 2. SPINNING VINYL RECORD + STATIONARY GLASS DOME LENS
@@ -921,8 +1260,8 @@ namespace VinylNowPlaying
 
             _vinylDisc = new Grid
             {
-                Width = 84,
-                Height = 84,
+                Width = VinylSize,
+                Height = VinylSize,
                 RenderTransformOrigin = new Point(0.5, 0.5)
             };
             _vinylRotation = new RotateTransform(0);
@@ -930,26 +1269,24 @@ namespace VinylNowPlaying
 
             if (_vinylBaseTexture != null)
             {
-                WpfImage vinylImg = new WpfImage
+                _vinylDisc.Children.Add(new WpfImage
                 {
                     Source = _vinylBaseTexture,
-                    Width = 84,
-                    Height = 84,
+                    Width = VinylSize,
+                    Height = VinylSize,
                     Stretch = Stretch.UniformToFill
-                };
-                _vinylDisc.Children.Add(vinylImg);
+                });
             }
             else
             {
-                Ellipse disc = new Ellipse
+                _vinylDisc.Children.Add(new Ellipse
                 {
-                    Width = 84,
-                    Height = 84,
+                    Width = VinylSize,
+                    Height = VinylSize,
                     Fill = new RadialGradientBrush(WpfColor.FromRgb(30, 32, 38), WpfColor.FromRgb(10, 12, 16)),
                     Stroke = new SolidColorBrush(WpfColor.FromRgb(65, 70, 82)),
                     StrokeThickness = 1.2
-                };
-                _vinylDisc.Children.Add(disc);
+                });
             }
 
             _coverBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
@@ -965,11 +1302,10 @@ namespace VinylNowPlaying
 
             vinylWrapper.Children.Add(_vinylDisc);
 
-            // Stationary Liquid Glass Lens Overlay
             Grid glassLensOverlay = new Grid
             {
-                Width = 84,
-                Height = 84,
+                Width = VinylSize,
+                Height = VinylSize,
                 IsHitTestVisible = false
             };
 
@@ -984,8 +1320,8 @@ namespace VinylNowPlaying
 
             glassLensOverlay.Children.Add(new Ellipse
             {
-                Width = 84,
-                Height = 84,
+                Width = VinylSize,
+                Height = VinylSize,
                 Stroke = discRimBrush,
                 StrokeThickness = 1.3
             });
@@ -1028,11 +1364,242 @@ namespace VinylNowPlaying
             });
 
             vinylWrapper.Children.Add(glassLensOverlay);
-            _rootContainer.Children.Add(vinylWrapper);
+            pillContainer.Children.Add(vinylWrapper);
+            _rootContainer.Children.Add(pillContainer);
 
             Content = _rootContainer;
 
             SetupVinylAnimation();
+        }
+
+        private void BuildKaraokeCard()
+        {
+            _lyricsSlideTransform = new TranslateTransform(0, 22);
+
+            _lyricsCard = new Border
+            {
+                Width = CapsuleWidth,
+                Height = LyricsCardHeight,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(CapsuleLeft, 0, 0, 6),
+                CornerRadius = new CornerRadius(LyricsCardRadius),
+                BorderBrush = CreateFresnelBorderBrush(),
+                BorderThickness = new Thickness(1.3),
+                Opacity = 0,
+                Visibility = Visibility.Collapsed,
+                RenderTransform = _lyricsSlideTransform,
+                Effect = new DropShadowEffect
+                {
+                    Color = WpfColor.FromRgb(4, 6, 12),
+                    BlurRadius = 20,
+                    ShadowDepth = 5,
+                    Direction = 315,
+                    Opacity = 0.7
+                }
+            };
+
+            Grid clipRoot = new Grid
+            {
+                Clip = new RectangleGeometry(new Rect(0, 0, CapsuleWidth - 2.6, LyricsCardHeight - 2.6), LyricsCardRadius - 1.3, LyricsCardRadius - 1.3)
+            };
+
+            // Smoked Liquid Glass Background
+            LinearGradientBrush bg = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0.9, 1)
+            };
+            bg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(174, 20, 24, 34), 0.0));
+            bg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(192, 12, 14, 22), 0.55));
+            bg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(204, 8, 10, 16), 1.0));
+            clipRoot.Children.Add(new Border { Background = bg, IsHitTestVisible = false });
+
+            // Adaptive Album Color Aura
+            _lyricsGlowStop0 = new GradientStop(WpfColor.FromArgb(88, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.0);
+            _lyricsGlowStop1 = new GradientStop(WpfColor.FromArgb(30, DefaultAccentColor.R, DefaultAccentColor.G, DefaultAccentColor.B), 0.5);
+            RadialGradientBrush aura = new RadialGradientBrush
+            {
+                Center = new Point(0.15, 0.85),
+                GradientOrigin = new Point(0.12, 0.90),
+                RadiusX = 0.85,
+                RadiusY = 0.90
+            };
+            aura.GradientStops.Add(_lyricsGlowStop0);
+            aura.GradientStops.Add(_lyricsGlowStop1);
+            aura.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 0, 0, 0), 1.0));
+            clipRoot.Children.Add(new Border { Background = aura, IsHitTestVisible = false });
+
+            // Frosted Noise
+            clipRoot.Children.Add(new Border { Background = _frostNoiseBrush, IsHitTestVisible = false });
+
+            // Top Glass Meniscus
+            LinearGradientBrush meniscus = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1)
+            };
+            meniscus.GradientStops.Add(new GradientStop(WpfColor.FromArgb(66, 255, 255, 255), 0.0));
+            meniscus.GradientStops.Add(new GradientStop(WpfColor.FromArgb(18, 232, 245, 255), 0.45));
+            meniscus.GradientStops.Add(new GradientStop(WpfColor.FromArgb(0, 255, 255, 255), 1.0));
+            clipRoot.Children.Add(new Border { Height = 36, VerticalAlignment = VerticalAlignment.Top, Background = meniscus, IsHitTestVisible = false });
+
+            // Inner 3D Glass Bevel
+            LinearGradientBrush bevel = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1)
+            };
+            bevel.GradientStops.Add(new GradientStop(WpfColor.FromArgb(82, 255, 255, 255), 0.0));
+            bevel.GradientStops.Add(new GradientStop(WpfColor.FromArgb(12, 255, 255, 255), 0.5));
+            bevel.GradientStops.Add(new GradientStop(WpfColor.FromArgb(34, 195, 224, 255), 1.0));
+            clipRoot.Children.Add(new Border
+            {
+                Margin = new Thickness(0.5),
+                CornerRadius = new CornerRadius(LyricsCardRadius - 2),
+                BorderBrush = bevel,
+                BorderThickness = new Thickness(1.0),
+                IsHitTestVisible = false
+            });
+
+            // 3-Line Karaoke Lyrics Stack
+            _lyricsScrollTransform = new TranslateTransform(0, 0);
+            _lyricsLinesHost = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 8, 16, 8),
+                RenderTransform = _lyricsScrollTransform
+            };
+
+            DropShadowEffect activeGlow = new DropShadowEffect
+            {
+                Color = WpfColor.FromRgb(220, 235, 255),
+                BlurRadius = 10,
+                ShadowDepth = 0,
+                Opacity = 0.55
+            };
+
+            _txtLyricPrev = new TextBlock
+            {
+                Text = "",
+                FontSize = 11.0,
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(115, 210, 220, 238)),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 0, 0, 3)
+            };
+
+            _txtLyricCurr = new TextBlock
+            {
+                Text = "",
+                FontSize = 14.0,
+                FontWeight = FontWeights.Bold,
+                Foreground = WpfBrushes.White,
+                TextWrapping = TextWrapping.Wrap,
+                MaxHeight = 38,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Effect = activeGlow,
+                Margin = new Thickness(0, 1, 0, 3)
+            };
+
+            _txtLyricNext = new TextBlock
+            {
+                Text = "",
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(158, 218, 228, 245)),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+
+            _lyricsLinesHost.Children.Add(_txtLyricPrev);
+            _lyricsLinesHost.Children.Add(_txtLyricCurr);
+            _lyricsLinesHost.Children.Add(_txtLyricNext);
+
+            clipRoot.Children.Add(_lyricsLinesHost);
+            _lyricsCard.Child = clipRoot;
+        }
+
+        private void UpdateKaraokePlacement()
+        {
+            if (_lyricsCard == null) return;
+            // If dragged near top of screen, flip karaoke card BELOW the pill!
+            bool showBelow = Top < 10;
+            if (showBelow)
+            {
+                _topLyricsRow.Height = new GridLength(0);
+                _bottomLyricsRow.Height = new GridLength(LyricsSlotHeight);
+                Grid.SetRow(_lyricsCard, 2);
+                _lyricsCard.VerticalAlignment = VerticalAlignment.Top;
+                _lyricsCard.Margin = new Thickness(CapsuleLeft, 6, 0, 0);
+            }
+            else
+            {
+                _topLyricsRow.Height = new GridLength(LyricsSlotHeight);
+                _bottomLyricsRow.Height = new GridLength(0);
+                Grid.SetRow(_lyricsCard, 0);
+                _lyricsCard.VerticalAlignment = VerticalAlignment.Bottom;
+                _lyricsCard.Margin = new Thickness(CapsuleLeft, 0, 0, 6);
+            }
+        }
+
+        private void ShowKaraokeCard()
+        {
+            if (!_lyricsEnabled || !_isFlownIn || _currentLyrics == null || _currentLyrics.Lines.Count == 0)
+            {
+                HideKaraokeCard();
+                return;
+            }
+            if (_lyricsPanelShown) return;
+            _lyricsPanelShown = true;
+
+            UpdateKaraokePlacement();
+            _lyricsCard.Visibility = Visibility.Visible;
+
+            bool isBelow = Grid.GetRow(_lyricsCard) == 2;
+            DoubleAnimation slideY = new DoubleAnimation
+            {
+                From = isBelow ? -18 : 18,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(360),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            DoubleAnimation fadeIn = new DoubleAnimation
+            {
+                From = 0,
+                To = 1,
+                Duration = TimeSpan.FromMilliseconds(300)
+            };
+            _lyricsSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideY);
+            _lyricsCard.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+        }
+
+        private void HideKaraokeCard()
+        {
+            if (!_lyricsPanelShown) return;
+            _lyricsPanelShown = false;
+
+            bool isBelow = Grid.GetRow(_lyricsCard) == 2;
+            DoubleAnimation slideY = new DoubleAnimation
+            {
+                From = 0,
+                To = isBelow ? -16 : 16,
+                Duration = TimeSpan.FromMilliseconds(260),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+            };
+            DoubleAnimation fadeOut = new DoubleAnimation
+            {
+                From = _lyricsCard.Opacity,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(240)
+            };
+            fadeOut.Completed += (s, e) =>
+            {
+                if (!_lyricsPanelShown)
+                    _lyricsCard.Visibility = Visibility.Collapsed;
+            };
+            _lyricsSlideTransform.BeginAnimation(TranslateTransform.YProperty, slideY);
+            _lyricsCard.BeginAnimation(UIElement.OpacityProperty, fadeOut);
         }
 
         private WpfContextMenu CreateContextMenu()
@@ -1044,6 +1611,21 @@ namespace VinylNowPlaying
                 BorderBrush = new SolidColorBrush(WpfColor.FromRgb(64, 72, 88)),
                 BorderThickness = new Thickness(1)
             };
+
+            MenuItem miLyrics = new MenuItem
+            {
+                Header = "🎤 Текст песни (Караоке)",
+                IsCheckable = true,
+                IsChecked = _lyricsEnabled,
+                Foreground = WpfBrushes.White
+            };
+            miLyrics.Click += (s, e) =>
+            {
+                _lyricsEnabled = miLyrics.IsChecked;
+                if (_lyricsEnabled) ShowKaraokeCard();
+                else HideKaraokeCard();
+            };
+            menu.Items.Add(miLyrics);
 
             MenuItem miAuto = new MenuItem
             {
@@ -1108,6 +1690,9 @@ namespace VinylNowPlaying
             Duration dur = new Duration(TimeSpan.FromMilliseconds(600));
             _ambientGlowStop0.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(115, accent.R, accent.G, accent.B), dur));
             _ambientGlowStop1.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(44, accent.R, accent.G, accent.B), dur));
+
+            _lyricsGlowStop0.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(95, accent.R, accent.G, accent.B), dur));
+            _lyricsGlowStop1.BeginAnimation(GradientStop.ColorProperty, new ColorAnimation(WpfColor.FromArgb(32, accent.R, accent.G, accent.B), dur));
 
             WpfColor lightTint = WpfColor.FromRgb(
                 (byte)Math.Min(255, 165 + accent.R * 90 / 255),
@@ -1211,12 +1796,17 @@ namespace VinylNowPlaying
             StartSpinning();
             _smoothTimelineTimer.Start();
             PlayLiquidShimmer();
+
+            if (_currentLyrics != null && _currentLyrics.Lines.Count > 0)
+                ShowKaraokeCard();
         }
 
         public void FlyOut()
         {
             if (!_isFlownIn) return;
             _isFlownIn = false;
+
+            HideKaraokeCard();
 
             DoubleAnimation slide = new DoubleAnimation
             {
@@ -1246,6 +1836,7 @@ namespace VinylNowPlaying
             Rect workArea = SystemParameters.WorkArea;
             Left = workArea.Right - Width - 18;
             Top = workArea.Bottom - Height - 18;
+            UpdateKaraokePlacement();
         }
 
         public void SetTrackInfo(TrackInfo info)
@@ -1299,7 +1890,37 @@ namespace VinylNowPlaying
                     FlyOut();
                     PauseSpinning();
                 }
+
+                // Fetch synced karaoke lyrics in background
+                StartLyricsFetch(info.Title, info.Artist, info.Duration);
             });
+        }
+
+        private async void StartLyricsFetch(string title, string artist, TimeSpan duration)
+        {
+            if (_lyricsCts != null)
+            {
+                _lyricsCts.Cancel();
+                _lyricsCts.Dispose();
+            }
+            _lyricsCts = new CancellationTokenSource();
+            CancellationToken ct = _lyricsCts.Token;
+
+            _currentLyrics = null;
+            _lastActiveLyricIndex = -2;
+            HideKaraokeCard();
+
+            LyricsData data = await _lyricsManager.FetchLyricsAsync(title, artist, duration, ct);
+            if (ct.IsCancellationRequested) return;
+
+            if (data != null && data.Lines != null && data.Lines.Count > 0)
+            {
+                _currentLyrics = data;
+                _lastActiveLyricIndex = -2;
+                UpdateKaraokeLine(GetEffectivePosition());
+                if (_isFlownIn && _lyricsEnabled)
+                    ShowKaraokeCard();
+            }
         }
 
         public void SetPlaybackState(bool isPlaying)
@@ -1335,21 +1956,27 @@ namespace VinylNowPlaying
             });
         }
 
+        private TimeSpan GetEffectivePosition()
+        {
+            TimeSpan displayPos = _currentPosition;
+            if (_isPlaying && _lastUpdateMoment != DateTime.MinValue)
+            {
+                TimeSpan delta = DateTime.Now - _lastUpdateMoment;
+                displayPos = _currentPosition + delta;
+                if (_duration.TotalSeconds > 0 && displayPos > _duration)
+                    displayPos = _duration;
+                if (displayPos < TimeSpan.Zero)
+                    displayPos = TimeSpan.Zero;
+            }
+            return displayPos;
+        }
+
         private void UpdateLiveTimeline()
         {
+            TimeSpan displayPos = GetEffectivePosition();
+
             if (_duration.TotalSeconds > 0)
             {
-                TimeSpan displayPos = _currentPosition;
-                if (_isPlaying && _lastUpdateMoment != DateTime.MinValue)
-                {
-                    TimeSpan delta = DateTime.Now - _lastUpdateMoment;
-                    displayPos = _currentPosition + delta;
-                    if (displayPos > _duration)
-                        displayPos = _duration;
-                    if (displayPos < TimeSpan.Zero)
-                        displayPos = TimeSpan.Zero;
-                }
-
                 _txtTime.Text = string.Format("{0:mm\\:ss} / {1:mm\\:ss}", displayPos, _duration);
                 double trackWidth = (_barTrack != null && _barTrack.ActualWidth > 0) ? _barTrack.ActualWidth : ProgressMaxWidth;
                 double fraction = Math.Max(0, Math.Min(1, displayPos.TotalSeconds / _duration.TotalSeconds));
@@ -1369,6 +1996,57 @@ namespace VinylNowPlaying
                 if (_progressOrb != null)
                     _progressOrb.Visibility = Visibility.Collapsed;
             }
+
+            UpdateKaraokeLine(displayPos);
+        }
+
+        private void UpdateKaraokeLine(TimeSpan displayPos)
+        {
+            if (_currentLyrics == null || _currentLyrics.Lines == null || _currentLyrics.Lines.Count == 0)
+                return;
+
+            List<LyricLine> lines = _currentLyrics.Lines;
+            TimeSpan lookahead = displayPos + TimeSpan.FromMilliseconds(200);
+
+            int activeIdx = -1;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (lines[i].Time <= lookahead)
+                    activeIdx = i;
+                else
+                    break;
+            }
+
+            if (activeIdx == _lastActiveLyricIndex) return;
+            _lastActiveLyricIndex = activeIdx;
+
+            string prevText = (activeIdx > 0) ? lines[activeIdx - 1].Text : "";
+            string currText = (activeIdx >= 0) ? lines[activeIdx].Text : "♪  ♪  ♪";
+            string nextText = (activeIdx + 1 < lines.Count) ? lines[activeIdx + 1].Text : "";
+
+            _txtLyricPrev.Text = prevText;
+            _txtLyricCurr.Text = currText;
+            _txtLyricNext.Text = nextText;
+
+            _txtLyricPrev.Visibility = string.IsNullOrEmpty(prevText) ? Visibility.Collapsed : Visibility.Visible;
+            _txtLyricNext.Visibility = string.IsNullOrEmpty(nextText) ? Visibility.Collapsed : Visibility.Visible;
+
+            // Smooth Yandex Music-style upward roll animation
+            DoubleAnimation roll = new DoubleAnimation
+            {
+                From = 10,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(260),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            DoubleAnimation fade = new DoubleAnimation
+            {
+                From = 0.45,
+                To = 1.0,
+                Duration = TimeSpan.FromMilliseconds(240)
+            };
+            _lyricsScrollTransform.BeginAnimation(TranslateTransform.YProperty, roll);
+            _txtLyricCurr.BeginAnimation(UIElement.OpacityProperty, fade);
         }
 
         public void TriggerTestAnimation()
@@ -1383,10 +2061,25 @@ namespace VinylNowPlaying
                 Position = TimeSpan.FromMinutes(1).Add(TimeSpan.FromSeconds(14)),
                 Duration = TimeSpan.FromMinutes(2).Add(TimeSpan.FromSeconds(55))
             };
+
             SetTrackInfo(demo);
+            if (_lyricsCts != null) { _lyricsCts.Cancel(); }
+            _currentLyrics = new LyricsData
+            {
+                IsSynced = true,
+                Source = "Demo",
+                Lines = new List<LyricLine>
+                {
+                    new LyricLine { Time = TimeSpan.FromSeconds(68), Text = "Я кручу винил на рабочем столе" },
+                    new LyricLine { Time = TimeSpan.FromSeconds(72), Text = "NaNaNa — эта ночь только для нас" },
+                    new LyricLine { Time = TimeSpan.FromSeconds(78), Text = "Сквозь жидкое стекло играет бит" }
+                }
+            };
+            _lastActiveLyricIndex = -2;
             SetTimeline(demo.Position, demo.Duration);
             FlyIn();
             ResumeSpinning();
+            ShowKaraokeCard();
         }
 
         private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -1403,12 +2096,13 @@ namespace VinylNowPlaying
         {
             _pollTimer.Stop();
             _smoothTimelineTimer.Stop();
+            if (_lyricsCts != null) _lyricsCts.Cancel();
             base.OnClosed(e);
         }
     }
 
     // ==========================================
-    // 4. PROGRAM ENTRY POINT & SYSTEM TRAY
+    // 5. PROGRAM ENTRY POINT & SYSTEM TRAY
     // ==========================================
     public class Program : Application
     {
