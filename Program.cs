@@ -360,21 +360,17 @@ namespace VinylNowPlaying
     {
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
-        private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int WS_EX_NOACTIVATE = 0x08000000;
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_NOMOVE = 0x0002;
-        private const uint SWP_NOACTIVATE = 0x0010;
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
-        private const double WindowWidth = 356.0;
+        private const double WindowWidth = 358.0;
         private const double WindowHeight = 104.0;
         private const double CapsuleLeft = 50.0;
-        private const double CapsuleTop = 15.0; // (104 - 74) / 2
-        private const double CapsuleWidth = 282.0;
+        private const double CapsuleWidth = 290.0;
         private const double CapsuleHeight = 74.0;
         private const double CapsuleRadius = 37.0;
-        private const double ProgressMaxWidth = 216.0;
+        private const double VinylLeft = 18.0;
+        private const double VinylSize = 84.0;
+        private const double ProgressMaxWidth = 214.0;
 
         private static readonly WpfColor DefaultAccentColor = WpfColor.FromRgb(108, 168, 255);
 
@@ -383,39 +379,6 @@ namespace VinylNowPlaying
 
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-
-        [DllImport("user32.dll")]
-        private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
-
-        [DllImport("user32.dll")]
-        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
-
-        [DllImport("user32.dll")]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct WindowCompositionAttributeData
-        {
-            public int Attribute;
-            public IntPtr Data;
-            public int SizeOfData;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct AccentPolicy
-        {
-            public int AccentState;
-            public int AccentFlags;
-            public uint GradientColor;
-            public int AnimationId;
-        }
-
-        // Real DWM Acrylic blur backdrop window parked behind the pill
-        private Window _backdropWindow;
-        private bool _backdropInitialized = false;
 
         private Grid _rootContainer;
         private TranslateTransform _slideTransform;
@@ -462,7 +425,6 @@ namespace VinylNowPlaying
             InitializeWindowProperties();
             CreateDefaultAssets();
             BuildUI();
-            InitializeBackdropWindow();
 
             _pollTimer = new DispatcherTimer();
             _pollTimer.Interval = TimeSpan.FromMilliseconds(400);
@@ -497,107 +459,6 @@ namespace VinylNowPlaying
             Rect workArea = SystemParameters.WorkArea;
             Left = workArea.Right - Width - 18;
             Top = workArea.Bottom - Height - 18;
-        }
-
-        private void InitializeBackdropWindow()
-        {
-            _backdropWindow = new Window
-            {
-                Width = CapsuleWidth - 2.0,
-                Height = CapsuleHeight - 2.0,
-                WindowStyle = WindowStyle.None,
-                AllowsTransparency = true,
-                Background = WpfBrushes.Transparent,
-                Topmost = true,
-                ShowInTaskbar = false,
-                ShowActivated = false,
-                ResizeMode = ResizeMode.NoResize,
-                IsHitTestVisible = false
-            };
-
-            _backdropWindow.SourceInitialized += (s, e) =>
-            {
-                IntPtr bgHwnd = new WindowInteropHelper(_backdropWindow).Handle;
-                int exStyle = GetWindowLong(bgHwnd, GWL_EXSTYLE);
-                SetWindowLong(bgHwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
-
-                ApplyBackdropRegionAndAcrylic(bgHwnd);
-                _backdropInitialized = true;
-            };
-        }
-
-        private void ApplyBackdropRegionAndAcrylic(IntPtr bgHwnd)
-        {
-            try
-            {
-                double dpiX = 1.0, dpiY = 1.0;
-                PresentationSource source = PresentationSource.FromVisual(this);
-                if (source != null && source.CompositionTarget != null)
-                {
-                    dpiX = source.CompositionTarget.TransformToDevice.M11;
-                    dpiY = source.CompositionTarget.TransformToDevice.M22;
-                }
-
-                int pxW = (int)Math.Round((CapsuleWidth - 2.0) * dpiX);
-                int pxH = (int)Math.Round((CapsuleHeight - 2.0) * dpiY);
-                IntPtr rgn = CreateRoundRectRgn(0, 0, pxW + 1, pxH + 1, pxH, pxH);
-                SetWindowRgn(bgHwnd, rgn, true);
-
-                AccentPolicy accent = new AccentPolicy
-                {
-                    AccentState = 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                    AccentFlags = 2,
-                    GradientColor = 0x140C0E16 // Subtle dark blur base; main tint comes from Liquid Glass WPF layers
-                };
-                int size = Marshal.SizeOf(accent);
-                IntPtr ptr = Marshal.AllocHGlobal(size);
-                Marshal.StructureToPtr(accent, ptr, false);
-                WindowCompositionAttributeData data = new WindowCompositionAttributeData
-                {
-                    Attribute = 19, // WCA_ACCENT_POLICY
-                    Data = ptr,
-                    SizeOfData = size
-                };
-                SetWindowCompositionAttribute(bgHwnd, ref data);
-                Marshal.FreeHGlobal(ptr);
-            }
-            catch { }
-        }
-
-        private void ShowBackdropBehindMain()
-        {
-            if (_backdropWindow == null || !_isFlownIn) return;
-            try
-            {
-                _backdropWindow.Left = Left + CapsuleLeft + 1.0;
-                _backdropWindow.Top = Top + CapsuleTop + 1.0;
-
-                if (!_backdropWindow.IsVisible)
-                    _backdropWindow.Show();
-
-                if (_backdropInitialized)
-                {
-                    IntPtr bgHwnd = new WindowInteropHelper(_backdropWindow).Handle;
-                    ApplyBackdropRegionAndAcrylic(bgHwnd);
-                }
-
-                IntPtr fgHwnd = new WindowInteropHelper(this).Handle;
-                IntPtr backHwnd = new WindowInteropHelper(_backdropWindow).Handle;
-                if (fgHwnd != IntPtr.Zero && backHwnd != IntPtr.Zero)
-                {
-                    SetWindowPos(fgHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    SetWindowPos(backHwnd, fgHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            }
-            catch { }
-        }
-
-        private void HideBackdrop()
-        {
-            if (_backdropWindow != null && _backdropWindow.IsVisible)
-            {
-                _backdropWindow.Hide();
-            }
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -690,7 +551,7 @@ namespace VinylNowPlaying
                 TileMode = TileMode.Tile,
                 Viewport = new Rect(0, 0, size, size),
                 ViewportUnits = BrushMappingMode.Absolute,
-                Opacity = 0.06
+                Opacity = 0.08
             };
         }
 
@@ -716,9 +577,7 @@ namespace VinylNowPlaying
                 }
                 if (e.ButtonState == MouseButtonState.Pressed)
                 {
-                    HideBackdrop();
                     DragMove();
-                    ShowBackdropBehindMain();
                 }
             };
 
@@ -764,15 +623,15 @@ namespace VinylNowPlaying
                 Clip = new RectangleGeometry(new Rect(0, 0, CapsuleWidth - 2.8, CapsuleHeight - 2.8), CapsuleRadius - 1.4, CapsuleRadius - 1.4)
             };
 
-            // Layer 1: Translucent dark smoked liquid glass body
+            // Layer 1: Translucent dark smoked liquid glass body (self-contained, zero rectangular backdrop bleed)
             LinearGradientBrush smokedGlassBg = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 0),
                 EndPoint = new Point(0.95, 1)
             };
-            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(136, 22, 26, 36), 0.0));
-            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(156, 13, 15, 23), 0.55));
-            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(170, 9, 11, 17), 1.0));
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(178, 22, 26, 36), 0.0));
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(196, 13, 15, 23), 0.55));
+            smokedGlassBg.GradientStops.Add(new GradientStop(WpfColor.FromArgb(208, 9, 11, 17), 1.0));
 
             glassClipRoot.Children.Add(new Border
             {
@@ -906,7 +765,7 @@ namespace VinylNowPlaying
             // Layer 7: Metadata (Title, Artist, Liquid Progress Timeline)
             Grid metaGrid = new Grid
             {
-                Margin = new Thickness(46, 9, 18, 8)
+                Margin = new Thickness(58, 9, 18, 8)
             };
             metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             metaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1045,11 +904,11 @@ namespace VinylNowPlaying
             // =========================================================
             Grid vinylWrapper = new Grid
             {
-                Width = 84,
-                Height = 84,
+                Width = VinylSize,
+                Height = VinylSize,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 0, 0),
+                Margin = new Thickness(VinylLeft, 0, 0, 0),
                 Effect = new DropShadowEffect
                 {
                     Color = WpfColor.FromRgb(4, 6, 12),
@@ -1348,11 +1207,6 @@ namespace VinylNowPlaying
                 Duration = TimeSpan.FromMilliseconds(540),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
-            slide.Completed += (s, e) =>
-            {
-                if (_isFlownIn)
-                    ShowBackdropBehindMain();
-            };
             _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
             StartSpinning();
             _smoothTimelineTimer.Start();
@@ -1363,8 +1217,6 @@ namespace VinylNowPlaying
         {
             if (!_isFlownIn) return;
             _isFlownIn = false;
-
-            HideBackdrop();
 
             DoubleAnimation slide = new DoubleAnimation
             {
@@ -1394,8 +1246,6 @@ namespace VinylNowPlaying
             Rect workArea = SystemParameters.WorkArea;
             Left = workArea.Right - Width - 18;
             Top = workArea.Bottom - Height - 18;
-            if (_isFlownIn)
-                ShowBackdropBehindMain();
         }
 
         public void SetTrackInfo(TrackInfo info)
@@ -1553,8 +1403,6 @@ namespace VinylNowPlaying
         {
             _pollTimer.Stop();
             _smoothTimelineTimer.Stop();
-            if (_backdropWindow != null)
-                _backdropWindow.Close();
             base.OnClosed(e);
         }
     }
