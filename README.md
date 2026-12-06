@@ -10,7 +10,7 @@
 
 ### ⬇️ Скачать
 
-- **[Страница загрузки Swiben](https://thepanamka.github.io/swiben/)** - лендинг с описанием и скачиванием в один клик
+- **[Страница загрузки Swiben](https://thepanamka.github.io/swiben/)**-лендинг с описанием и скачиванием в один клик
 - **[Скачать последний релиз (`VinylNowPlaying.exe`)](https://github.com/thepanamka/swiben/releases/latest/download/VinylNowPlaying.exe)** (или напрямую из [`main`](https://github.com/thepanamka/swiben/raw/main/VinylNowPlaying.exe))
 - **[Все релизы на GitHub](https://github.com/thepanamka/swiben/releases)**
 
