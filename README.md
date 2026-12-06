@@ -1,8 +1,18 @@
 # 🎵 Swiben (Виджет виниловой пластинки для Windows)
 
-Стильный плавающий виджет для Windows 10 / 11 в стиле **Liquid Glass** (полупрозрачное жидкое стекло с реальным размытием фона, бликами Френеля и адаптивной подсветкой под обложку) и крутящейся виниловой пластинкой, которая вылетает справа экрана **только при воспроизведении музыки** из любых источников.
+Стильный плавающий виджет для Windows 10 / 11 в стиле **Liquid Glass** (полупрозрачное жидкое стекло с бликами Френеля, караоке-текстом в стиле Яндекс Музыки и адаптивной подсветкой под обложку) и крутящейся виниловой пластинкой, которая вылетает справа экрана **только при воспроизведении музыки** из любых источников.
+
+[![Скачать VinylNowPlaying.exe](https://img.shields.io/badge/Скачать-VinylNowPlaying.exe-6ca8ff?style=for-the-badge&logo=windows)](https://github.com/thepanamka/swiben/releases/latest/download/VinylNowPlaying.exe)
+[![Страница загрузки](https://img.shields.io/badge/Страница_загрузки-GitHub_Pages-dc3458?style=for-the-badge)](https://thepanamka.github.io/swiben/)
+[![Релизы](https://img.shields.io/github/v/release/thepanamka/swiben?style=for-the-badge&label=Релиз)](https://github.com/thepanamka/swiben/releases/latest)
 
 ![Превью виджета](preview.png)
+
+### ⬇️ Скачать
+
+- **[Страница загрузки Swiben](https://thepanamka.github.io/swiben/)** — лендинг с описанием и скачиванием в один клик
+- **[Скачать последний релиз (`VinylNowPlaying.exe`)](https://github.com/thepanamka/swiben/releases/latest/download/VinylNowPlaying.exe)** (или напрямую из [`main`](https://github.com/thepanamka/swiben/raw/main/VinylNowPlaying.exe))
+- **[Все релизы на GitHub](https://github.com/thepanamka/swiben/releases)**
 
 ---
 

@@ -1,0 +1,43 @@
+name: Release Swiben
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build VinylNowPlaying.exe
+        shell: cmd
+        run: |
+          set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          "%CSC%" /target:winexe /out:VinylNowPlaying.exe /win32icon:assets\app.ico ^
+            /resource:assets\vinyl_base.png,VinylWidget.vinyl_base.png ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\PresentationCore.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\PresentationFramework.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\WindowsBase.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Xaml.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Core.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Drawing.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Windows.Forms.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.dll" ^
+            /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll" ^
+            /r:"C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Runtime.WindowsRuntime\v4.0_4.0.0.0__b77a5c561934e089\System.Runtime.WindowsRuntime.dll" ^
+            Program.cs
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" VinylNowPlaying.exe `
+            --title "Swiben ${{ github.ref_name }}" `
+            --notes "Плавающий Liquid Glass виджет виниловой пластинки и караоке для Windows 10/11. Скачайте и запустите \`VinylNowPlaying.exe\`."
