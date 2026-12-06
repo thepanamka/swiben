@@ -666,12 +666,12 @@ namespace VinylNowPlaying
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int WS_EX_NOACTIVATE = 0x08000000;
 
-        private const double WindowWidth = 358.0;
-        private const double PillSlotHeight = 96.0;
-        private const double LyricsSlotHeight = 110.0;
-        private const double WindowHeight = PillSlotHeight + LyricsSlotHeight; // 206
+        private const double WindowWidth = 376.0;
+        private const double PillSlotHeight = 120.0;
+        private const double LyricsSlotHeight = 122.0;
+        private const double WindowHeight = PillSlotHeight + LyricsSlotHeight; // 242
 
-        private const double CapsuleLeft = 50.0;
+        private const double CapsuleLeft = 58.0;
         private const double CapsuleWidth = 290.0;
         private const double CapsuleHeight = 74.0;
         private const double CapsuleRadius = 37.0;
@@ -679,7 +679,7 @@ namespace VinylNowPlaying
         private const double LyricsCardHeight = 104.0;
         private const double LyricsCardRadius = 24.0;
 
-        private const double VinylLeft = 18.0;
+        private const double VinylLeft = 26.0;
         private const double VinylSize = 84.0;
         private const double ProgressMaxWidth = 214.0;
 
@@ -804,8 +804,8 @@ namespace VinylNowPlaying
             ResizeMode = ResizeMode.NoResize;
 
             Rect workArea = SystemParameters.WorkArea;
-            Left = workArea.Right - Width - 18;
-            Top = workArea.Bottom - Height - 18;
+            Left = workArea.Right - Width - 6;
+            Top = workArea.Bottom - Height - 4;
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -968,7 +968,15 @@ namespace VinylNowPlaying
                 Width = WindowWidth,
                 Height = PillSlotHeight,
                 Background = WpfBrushes.Transparent,
-                ClipToBounds = false
+                ClipToBounds = false,
+                Effect = new DropShadowEffect
+                {
+                    Color = WpfColor.FromRgb(4, 6, 12),
+                    BlurRadius = 18,
+                    ShadowDepth = 3,
+                    Direction = 270,
+                    Opacity = 0.52
+                }
             };
             System.Windows.Controls.Panel.SetZIndex(pillContainer, 2);
             Grid.SetRow(pillContainer, 1);
@@ -982,15 +990,7 @@ namespace VinylNowPlaying
                 Margin = new Thickness(CapsuleLeft, 0, 0, 0),
                 CornerRadius = new CornerRadius(CapsuleRadius),
                 BorderBrush = CreateFresnelBorderBrush(),
-                BorderThickness = new Thickness(1.4),
-                Effect = new DropShadowEffect
-                {
-                    Color = WpfColor.FromRgb(4, 6, 12),
-                    BlurRadius = 22,
-                    ShadowDepth = 6,
-                    Direction = 315,
-                    Opacity = 0.72
-                }
+                BorderThickness = new Thickness(1.4)
             };
 
             Grid glassClipRoot = new Grid
@@ -1267,10 +1267,9 @@ namespace VinylNowPlaying
                 Effect = new DropShadowEffect
                 {
                     Color = WpfColor.FromRgb(4, 6, 12),
-                    BlurRadius = 16,
-                    ShadowDepth = 4,
-                    Direction = 315,
-                    Opacity = 0.85
+                    BlurRadius = 8,
+                    ShadowDepth = 0,
+                    Opacity = 0.30
                 }
             };
 
@@ -1398,7 +1397,7 @@ namespace VinylNowPlaying
                 Height = LyricsCardHeight,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(CapsuleLeft, 0, 0, 6),
+                Margin = new Thickness(CapsuleLeft, 0, 0, -12),
                 CornerRadius = new CornerRadius(LyricsCardRadius),
                 BorderBrush = CreateFresnelBorderBrush(),
                 BorderThickness = new Thickness(1.3),
@@ -1408,10 +1407,10 @@ namespace VinylNowPlaying
                 Effect = new DropShadowEffect
                 {
                     Color = WpfColor.FromRgb(4, 6, 12),
-                    BlurRadius = 20,
-                    ShadowDepth = 5,
-                    Direction = 315,
-                    Opacity = 0.7
+                    BlurRadius = 18,
+                    ShadowDepth = 3,
+                    Direction = 270,
+                    Opacity = 0.50
                 }
             };
 
@@ -1547,7 +1546,7 @@ namespace VinylNowPlaying
                 _bottomLyricsRow.Height = new GridLength(LyricsSlotHeight);
                 Grid.SetRow(_lyricsCard, 2);
                 _lyricsCard.VerticalAlignment = VerticalAlignment.Top;
-                _lyricsCard.Margin = new Thickness(CapsuleLeft, 6, 0, 0);
+                _lyricsCard.Margin = new Thickness(CapsuleLeft, -12, 0, 0);
             }
             else
             {
@@ -1555,7 +1554,7 @@ namespace VinylNowPlaying
                 _bottomLyricsRow.Height = new GridLength(0);
                 Grid.SetRow(_lyricsCard, 0);
                 _lyricsCard.VerticalAlignment = VerticalAlignment.Bottom;
-                _lyricsCard.Margin = new Thickness(CapsuleLeft, 0, 0, 6);
+                _lyricsCard.Margin = new Thickness(CapsuleLeft, 0, 0, -12);
             }
         }
 
@@ -1918,8 +1917,8 @@ namespace VinylNowPlaying
         public void ResetPosition()
         {
             Rect workArea = SystemParameters.WorkArea;
-            Left = workArea.Right - Width - 18;
-            Top = workArea.Bottom - Height - 18;
+            Left = workArea.Right - Width - 6;
+            Top = workArea.Bottom - Height - 4;
             UpdateKaraokePlacement();
         }
 
